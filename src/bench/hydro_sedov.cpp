@@ -45,6 +45,7 @@
 #include <cstring>
 #include <map>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
@@ -334,6 +335,79 @@ void run(const Options& o, Points points) {
         std::cout << "\n";
     };
 
+    // SCRATCH (ROOF_LOCALITY=step,step,...): how far the order of cells and faces is from sorted.
+    std::vector<long long> locality_steps;
+    if (const char* list = std::getenv("ROOF_LOCALITY")) {
+        std::stringstream in(list);
+        for (std::string item; std::getline(in, item, ',');) locality_steps.push_back(std::stoll(item));
+    }
+    auto locality = [&](long long step, double t) {
+        if (std::find(locality_steps.begin(), locality_steps.end(), step) == locality_steps.end()) return;
+        const auto owner = to_host(mesh.owner());
+        const auto neighbour = to_host(mesh.neighbour());
+        const auto start = to_host(mesh.cell_face_start());
+        const auto list = to_host(mesh.cell_face());
+        const auto xh = to_host(mesh.positions());
+        const long long faces = mesh.faces();
+        auto percent = [](std::vector<long long>& v, double q) {
+            auto at = v.begin() + static_cast<long long>(q * (v.size() - 1));
+            std::nth_element(v.begin(), at, v.end());
+            return *at;
+        };
+        // Next face in the array: how far its owner is; a sorted array has steps of 0 or 1.
+        std::vector<long long> owner_step(faces - 1), pair(faces), span(n);
+        long long same_owner_window = 0;
+        for (long long f = 0; f + 1 < faces; ++f) {
+            owner_step[f] = std::abs(owner(f + 1) - owner(f));
+            same_owner_window += owner_step[f] <= 64;
+        }
+        for (long long f = 0; f < faces; ++f) pair[f] = std::abs(neighbour(f) - owner(f));
+        // A cell's faces: how much of the face arrays one list spreads over; line = 128 B of 3-double rows (5 faces).
+        long long lines = 0, entries = 0;
+        for (long long i = 0; i < n; ++i) {
+            std::vector<int> ids;
+            for (int k = start(i); k < start(i + 1); ++k) ids.push_back(list(k));
+            std::sort(ids.begin(), ids.end());
+            span[i] = ids.back() - ids.front();
+            long long seen = -1;
+            for (int f : ids) {
+                entries++;
+                if (f / 5 != seen) lines++;
+                seen = f / 5;
+            }
+        }
+        // Cells against the Morton order of their positions now.
+        std::vector<std::pair<std::uint64_t, int>> keys(n);
+        auto spread = [](std::uint64_t v) {
+            v &= 0x1fffff;
+            v = (v | v << 32) & 0x1f00000000ffffULL;
+            v = (v | v << 16) & 0x1f0000ff0000ffULL;
+            v = (v | v << 8) & 0x100f00f00f00f00fULL;
+            v = (v | v << 4) & 0x10c30c30c30c30c3ULL;
+            v = (v | v << 2) & 0x1249249249249249ULL;
+            return v;
+        };
+        for (long long i = 0; i < n; ++i) {
+            std::uint64_t key = 0;
+            for (int a = 0; a < 3; ++a) key |= spread(static_cast<std::uint64_t>(xh(i, a) * box.inverse[a] * (1 << 21))) << a;
+            keys[i] = {key, static_cast<int>(i)};
+        }
+        std::sort(keys.begin(), keys.end());
+        std::vector<int> rank(n);
+        for (long long r = 0; r < n; ++r) rank[keys[r].second] = static_cast<int>(r);
+        std::vector<long long> displaced(n), pair_sorted(faces);
+        for (long long i = 0; i < n; ++i) displaced[i] = std::abs(rank[i] - i);
+        for (long long f = 0; f < faces; ++f) pair_sorted[f] = std::abs(rank[neighbour(f)] - rank[owner(f)]);
+        std::cout << "locality: step=" << step << " t=" << t << " faces=" << faces
+                  << " owner_step_p50=" << percent(owner_step, 0.5) << " p90=" << percent(owner_step, 0.9) << " p99=" << percent(owner_step, 0.99)
+                  << " within64=" << static_cast<double>(same_owner_window) / (faces - 1)
+                  << " pair_p50=" << percent(pair, 0.5) << " pair_p90=" << percent(pair, 0.9) << " pair_p99=" << percent(pair, 0.99)
+                  << " pair_if_resorted_p50=" << percent(pair_sorted, 0.5) << " p90=" << percent(pair_sorted, 0.9) << " p99=" << percent(pair_sorted, 0.99)
+                  << " list_span_p50=" << percent(span, 0.5) << " p90=" << percent(span, 0.9)
+                  << " lines_per_entry=" << static_cast<double>(lines) / entries
+                  << " cell_displaced_p50=" << percent(displaced, 0.5) << " p90=" << percent(displaced, 0.9) << "\n";
+    };
+
     const Totals before = totals(fv);
     if (!o.out.empty()) write(0, 0.0);
     std::vector<double> prim_ms, sweep_ms, flux_ms, update_ms, drift_ms, mesh_ms, cells_ms;
@@ -350,6 +424,7 @@ void run(const Options& o, Points points) {
             dt = t_next - t;
             snapshot = true;
         }
+        locality(steps, t);
         fv.step(dt, &timings);
         prim_ms.push_back(timings.primitives);
         sweep_ms.push_back(timings.sweep);

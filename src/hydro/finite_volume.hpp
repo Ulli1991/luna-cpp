@@ -5,6 +5,7 @@
 #include "voronoi_mesh.hpp"
 
 #include <Kokkos_Core.hpp>
+#include <cstdlib>
 
 #include <cstdint>
 #include <stdexcept>
@@ -339,6 +340,97 @@ public:
         geometry_ = {mesh.owner(),     mesh.neighbour(), mesh.cell_face_start(), mesh.cell_face(),
                      mesh.area(),      mesh.face_centroid(), mesh.centroid(),    mesh.face_rows(),
                      mesh.gradient_weights(), mesh.volume(), mesh.positions(),   mesh.sides()};
+        if (sort_faces_) apply_sorted_faces();
+#ifdef ROOF_SIGMA
+        if (order_stale_) build_order();
+        order_stale_ = false;
+#endif
+    }
+
+#ifdef ROOF_SIGMA
+    // SCRATCH: cells visited in order of their list length within windows of sigma cells (ROOF_SIGMA, default 256),
+    // so that the 32 threads of a warp have about as many faces; each thread stays with its cell's data.
+    int sigma_ = std::getenv("ROOF_SIGMA") ? std::atoi(std::getenv("ROOF_SIGMA")) : 256;
+    bool order_stale_ = true;
+    Kokkos::View<int*, Memory> visit_;
+    template <class Body>
+    struct Ordered {
+        Body body;
+        Kokkos::View<int*, Memory> order;
+        KOKKOS_INLINE_FUNCTION void operator()(int k) const { body(order(k)); }
+    };
+    void build_order() {
+        if (visit_.extent(0) == 0) visit_ = Kokkos::View<int*, Memory>("visit_order", n_);
+        const auto order = visit_;
+        const auto start = geometry_.start;
+        const int n = n_, sigma = sigma_;
+        Kokkos::parallel_for(
+            "roof::order", Kokkos::RangePolicy<ExecSpace>(exec_, 0, (n + sigma - 1) / sigma), KOKKOS_LAMBDA(int w) {
+                const int first = w * sigma, last = Kokkos::min(n, first + sigma);
+                int count[64] = {};
+                for (int i = first; i < last; ++i) ++count[Kokkos::min(start(i + 1) - start(i), 63)];
+                int at = first;
+                for (int b = 0; b < 64; ++b) {
+                    const int here = count[b];
+                    count[b] = at;
+                    at += here;
+                }
+                for (int i = first; i < last; ++i) order(count[Kokkos::min(start(i + 1) - start(i), 63)]++) = i;
+            });
+    }
+#endif
+
+    // SCRATCH (ROOF_SORT_FACES): faces in order of their owner, cell lists as they are, in arrays
+    // of the hydro; the mesh's numbering untouched. Each list keeps its order, so the bits do not change.
+    bool sort_faces_ = std::getenv("ROOF_SORT_FACES") != nullptr;
+    bool faces_stale_ = true;
+    Kokkos::View<int*, Memory> sorted_owner_, sorted_neighbour_, sorted_list_, sorted_new_;
+    typename Mesh::Rows::non_const_type sorted_area_, sorted_centroid_;
+    void apply_sorted_faces() {
+        if (faces_stale_) build_sorted_faces();
+        faces_stale_ = false;
+        geometry_.owner = sorted_owner_;
+        geometry_.neighbour = sorted_neighbour_;
+        geometry_.face = sorted_list_;
+        geometry_.area = sorted_area_;
+        geometry_.face_centroid = sorted_centroid_;
+    }
+    void build_sorted_faces() {
+        const Geometry geo = geometry_;
+        const int faces = faces_, entries = static_cast<int>(geo.face.extent(0));
+        if (static_cast<int>(sorted_new_.extent(0)) < faces) {
+            const int capacity = faces + faces / 16;
+            sorted_owner_ = Kokkos::View<int*, Memory>("sorted_owner", capacity);
+            sorted_neighbour_ = Kokkos::View<int*, Memory>("sorted_neighbour", capacity);
+            sorted_new_ = Kokkos::View<int*, Memory>("sorted_new", capacity);
+            sorted_area_ = decltype(sorted_area_)("sorted_area", capacity);
+            sorted_centroid_ = decltype(sorted_centroid_)("sorted_centroid", capacity);
+        }
+        if (static_cast<int>(sorted_list_.extent(0)) < entries)
+            sorted_list_ = Kokkos::View<int*, Memory>("sorted_list", entries + entries / 16);
+        const auto owner = sorted_owner_, neighbour = sorted_neighbour_, renumbered = sorted_new_, list = sorted_list_;
+        const auto area = sorted_area_, centroid = sorted_centroid_;
+        Kokkos::parallel_scan(
+            "roof::sort_faces", Kokkos::RangePolicy<ExecSpace>(exec_, 0, n_), KOKKOS_LAMBDA(int i, int& sum, bool final) {
+                for (int k = geo.start(i); k < geo.start(i + 1); ++k) {
+                    const int f = geo.face(k);
+                    if (geo.owner(f) != i) continue;
+                    if (final) renumbered(f) = sum;
+                    ++sum;
+                }
+            });
+        Kokkos::parallel_for(
+            "roof::copy_faces", Kokkos::RangePolicy<ExecSpace>(exec_, 0, faces), KOKKOS_LAMBDA(int f) {
+                const int to = renumbered(f);
+                owner(to) = geo.owner(f);
+                neighbour(to) = geo.neighbour(f);
+                for (int a = 0; a < D; ++a) {
+                    area(to, a) = geo.area(f, a);
+                    centroid(to, a) = geo.face_centroid(f, a);
+                }
+            });
+        Kokkos::parallel_for(
+            "roof::copy_list", Kokkos::RangePolicy<ExecSpace>(exec_, 0, entries), KOKKOS_LAMBDA(int k) { list(k) = renumbered(geo.face(k)); });
     }
 
     // Sizes of the per-cell rows, each part on a 32-byte boundary.
@@ -647,8 +739,13 @@ public:
     double sweep(double courant) {
         const Kokkos::RangePolicy<ExecSpace> cells(exec_, 0, n_);
         if constexpr (Moving || Order == 1)
+#ifdef ROOF_SIGMA
+            Kokkos::parallel_for("hydro::sweep", cells,
+                                 Ordered<Sweep<Moving, Order == 1>>{{prims_, w_, gradients_, exponents_, geometry_, gas_, limiter_}, visit_});
+#else
             Kokkos::parallel_for("hydro::sweep", cells,
                                  Sweep<Moving, Order == 1>{prims_, w_, gradients_, exponents_, geometry_, gas_, limiter_});
+#endif
         double by_cell = 0, by_face = 0;
         Kokkos::parallel_reduce("hydro::cell_step", cells, CellStep<Moving>{prims_, w_, courant}, Kokkos::Min<double>(by_cell));
         Kokkos::parallel_reduce("hydro::face_step", Kokkos::RangePolicy<ExecSpace>(exec_, 0, faces_),
@@ -678,8 +775,12 @@ public:
         mesh_stats_.device_flips += report.flips;
         phase_end(timings, &Timings::mesh);
         mesh_->update_cells();
-        phase_end(timings, &Timings::cells);
+        faces_stale_ = true;
+#ifdef ROOF_SIGMA
+        order_stale_ = true;
+#endif
         refresh();
+        phase_end(timings, &Timings::cells);
     }
 
     // The flux through face f (times its area, from owner to neighbour);
@@ -799,6 +900,10 @@ public:
         }
     };
 
+#ifdef ROOF_REUSE
+    // SCRATCH: pass 2 per cell, once: row i = W - dt A(W) g (dt the whole step) and c - c_old + dt w / 2 ... see build_pass2_rows().
+    using Pass2Rows = Kokkos::View<double* [V + D], Kokkos::LayoutRight, Memory>;
+#endif
     // The fluxes of the two-pass integrator (step_two_pass()). First pass: the
     // mesh of t^n, W^n + g (x_f^n - c^n), no half step. Second pass: the mesh of
     // t^n+1, W^n - dt A(W^n) g + g (x_f^n+1 - c^n), which is FaceFlux::side with
@@ -807,9 +912,23 @@ public:
     template <bool Second>
     struct TwoPassFlux : FaceFlux<1, true> {
         Points old_centroid;
+#ifdef ROOF_REUSE
+        Pass2Rows rows;
+#endif
 
         KOKKOS_INLINE_FUNCTION State pass_side(int i, Vec r, int& fallbacks) const {
             if constexpr (Second) {
+#ifdef ROOF_REUSE
+                if constexpr (std::is_same_v<G, double>) {
+                    const Gradient<D, G> grad = this->gradient(i);
+                    const Vec shifted = r + make_vec<D>([&](int a) { return rows(i, V + a); });
+                    State Wf;
+                    for (int v = 0; v < V; ++v) Wf[v] = rows(i, v) + dot(grad[v], shifted);
+                    if (Wf[0] > 0 && Wf[D + 1] > 0) return Wf;
+                    ++fallbacks;
+                    return primitive_row(this->prim, i);
+                }
+#endif
                 const Vec moved = this->geo.row(this->w, i) * (0.5 * this->dt);
                 return this->side(i, r + this->geo.row(this->geo.centroid, i) - this->geo.row(old_centroid, i) + moved, fallbacks);
             } else {
@@ -856,13 +975,51 @@ public:
             "hydro::keep_centroids", Kokkos::RangePolicy<ExecSpace>(exec_, 0, n_), KOKKOS_LAMBDA(int i) {
                 for (int a = 0; a < D; ++a) old(i, a) = geo.centroid(i, a);
             });
+#ifdef ROOF_REUSE
+        apply<1>(TwoPassFlux<false>{{q_, prims_, gradients_, exponents_, w_, geometry_, gas_, 0.0}, old_centroid_, {}}, 0.5 * dt, timings);
+#else
         apply<1>(TwoPassFlux<false>{{q_, prims_, gradients_, exponents_, w_, geometry_, gas_, 0.0}, old_centroid_}, 0.5 * dt, timings);
+#endif
         const long long first = fallbacks_;
         move(dt, timings);
         borrow_scratch();
+#ifdef ROOF_REUSE
+        if (pass2_rows_.extent(0) == 0) pass2_rows_ = Pass2Rows("pass2_rows", n_);
+        build_pass2_rows(dt);
+        phase_end(timings, &Timings::fluxes);
+        apply<1>(TwoPassFlux<true>{{q_, prims_, gradients_, exponents_, w_, geometry_, gas_, 2 * dt}, old_centroid_, pass2_rows_}, 0.5 * dt, timings);
+#else
         apply<1>(TwoPassFlux<true>{{q_, prims_, gradients_, exponents_, w_, geometry_, gas_, 2 * dt}, old_centroid_}, 0.5 * dt, timings);
+#endif
         fallbacks_ += first;
     }
+
+#ifdef ROOF_REUSE
+    Pass2Rows pass2_rows_;
+    void build_pass2_rows(double dt) {
+        const auto rows = pass2_rows_;
+        const FaceFlux<1, true> f{q_, prims_, gradients_, exponents_, w_, geometry_, gas_, 2 * dt};
+        const auto old = old_centroid_;
+        const Geometry geo = geometry_;
+        const Gas gas = gas_;
+        const double h = dt;
+        Kokkos::parallel_for(
+            "roof::pass2_rows", Kokkos::RangePolicy<ExecSpace>(exec_, 0, n_), KOKKOS_LAMBDA(int i) {
+                const State W = primitive_row(f.prim, i);
+                (void)gas;
+                (void)h;
+                (void)rows;
+                (void)W;
+                if constexpr (std::is_same_v<G, double>) {
+                    const State half = half_step(W, f.gradient(i), 2 * h, gas);
+                    for (int v = 0; v < V; ++v) rows(i, v) = half[v];
+                }
+                const Vec moved = geo.row(f.w, i) * h;
+                const Vec shift = geo.row(geo.centroid, i) - geo.row(old, i) + moved;
+                for (int a = 0; a < D; ++a) rows(i, V + a) = shift[a];
+            });
+    }
+#endif
 
     template <int Order>
     void advance(double dt, Timings* timings) {
@@ -908,6 +1065,9 @@ public:
             return;
         }
         const auto F = flux_;
+#ifdef ROOF_SIGMA
+        const auto order = visit_;
+#endif
         Kokkos::parallel_reduce(
             "hydro::fluxes", Kokkos::RangePolicy<ExecSpace>(exec_, 0, faces_),
             KOKKOS_LAMBDA(int f, long long& count) {
@@ -919,7 +1079,12 @@ public:
             fallbacks_);
         phase_end(timings, &Timings::fluxes);
         Kokkos::parallel_for(
-            "hydro::update", Kokkos::RangePolicy<ExecSpace>(exec_, 0, n_), KOKKOS_LAMBDA(int i) {
+            "hydro::update", Kokkos::RangePolicy<ExecSpace>(exec_, 0, n_), KOKKOS_LAMBDA(int index) {
+#ifdef ROOF_SIGMA
+                const int i = order(index);
+#else
+                const int i = index;
+#endif
                 State sum{};
                 for (int k = geo.start(i); k < geo.start(i + 1); ++k) {
                     const int f = geo.face(k);
