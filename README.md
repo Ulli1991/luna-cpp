@@ -55,31 +55,7 @@ Elsewhere, point `CMAKE_PREFIX_PATH` at a Kokkos installation with the backend y
 - `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` (always on in `CMakeLists.txt`) writes the database clang-tidy needs: `bash scripts/lint_cpp.sh build-omp` (Raven: `module load clang/20`).
 - `-DVORONOI_SANITIZERS=ON` adds address and undefined-behaviour sanitizers to a host build.
 
-## Tests
-
-Run times are in [TESTING.md](TESTING.md). The mesh's own tests are in voronoi-cpp.
-
-| Test | Specifies |
-|---|---|
-| `hydro` | HLLC and HLL fluxes, conservation, bit-identical runs, moving-mesh invariances (bulk velocity, Galilean blast) |
-| `hydro_wave` | moving 3D step on smooth flow, both integrators: Yee's vortex and a sound wave against measured bounds |
-| `hydro2d` | 2D hydro, static and moving: uniform states, conservation, sound-wave order, Sod, Noh, a Galilean blast |
-| `hydro1d` | 1D hydro: conservation, inflow, cells from a wall with the budget through it, Sod against the exact solution; LUNA's final states of Sod, Shu-Osher and Woodward-Colella at N = 16 to 1e-12 |
-
-```sh
-ctest --test-dir build-cuda --output-on-failure
-OMP_NUM_THREADS=1 ctest --test-dir build-omp
-```
-
-CI (`.github/workflows/checks.yml`) runs clang-tidy and the CPU tests in ordinary and sanitizer builds against a pinned Serial Kokkos 5.0.2, with the submodule checked out. It does not run GPU jobs.
-
-## The hydro
-
-`hydro::FiniteVolume` (`src/hydro/`) runs finite volumes on a static or moving `voronoi::Mesh`. On a moving mesh the points follow the flow with a drift towards the cell centroids, the mesh is repaired every step, and fluxes go through the moving faces. Each step uses least-squares gradients of the primitives, a MUSCL-Hancock half step, and HLLC (default) or HLL along each face normal, with one global time step (Courant factor 0.3). Order 0 is first-order Godunov. Every cell sums over its face list in a fixed order, which makes runs bit-reproducible. There are two update loops: per face (default at second order) and per cell (default at first order).
-
-On a moving mesh the default integrator is AREPO next generation's two passes: fluxes on the mesh at the start of the step, half applied, the mesh update, then fluxes on the new mesh, half applied. `--integrator=one-pass` selects the MUSCL-Hancock step of the static mesh instead. Moving-mesh numbers below name the integrator used.
-
-In 3D the default precision, moving and static, is `grad32`: gradients, limiter and face-state change in float, everything else double. `--precision=double` selects double throughout, with the bits of the old default, for reproducing old results; logs of those runs call it `default`. 2D and 1D stay double: `grad32` has not been measured in 2D, and 1D has no precision options. Results older than this change, including the 2D, 1D and accuracy figures below, are double.
+## Running
 
 ```text
 hydro_sedov <side> <jittered|uniform> [--order=0|1] [--update=cell|face] [--limiter=face|cell|none]
@@ -89,64 +65,25 @@ hydro_wave3d <sound|simple|vortex|tube> <nx> [--moving] [--integrator=one-pass|t
 sbatch -o <logs>/hydro-%j.out scripts/hydro_a100.sh build-cuda <out> <mode> (see the script)
 ```
 
-`hydro_sedov` (needs HDF5; on Raven `module load hdf5-serial`) runs a Sedov blast (1e51 erg, n = 1 cm⁻³, 50 pc box, 1e4 yr) and writes HDF5 snapshots. Speed on one A100 at 1305 MHz, 40 steps, jittered points, LUNA in the same job; jobs and details are in [docs/measurements.md](docs/measurements.md).
-
-| G cell updates per second | 2,097,152 cells | 16,777,216 cells |
-|---|---|---|
-| moving mesh, two passes (default), `grad32` (default), HLLC, per-face loop (mesh update included) | 0.072 | 0.076 |
-| moving mesh, one pass, same | 0.091 | 0.099 |
-| static mesh, MUSCL-Hancock HLLC, `grad32`, per-face loop | 0.170 | 0.166 |
-| static mesh, MUSCL-Hancock HLL, `grad32`, per-face loop | 0.177 | |
-| static mesh, first order HLLC, per-cell loop | 0.312 | |
-| `--precision=double`: moving, two passes | 0.067 | 0.070 |
-| `--precision=double`: moving, one pass | 0.084 | 0.091 |
-| `--precision=double`: static, HLLC | 0.152 | 0.148 |
-| LUNA, MC, HLLC, Pallas, FP64 | 0.47 | 0.87 |
-| LUNA, same, FP32 | 0.68 | 1.74 |
-| device memory, static (per-face, second order), `grad32` | 2185 B/cell | 2185 B/cell |
-| device memory, moving, two passes (per-face), `grad32` | 2255 B/cell | 2255 B/cell |
-| device memory, moving, one pass (per-face), `grad32` | 2233 B/cell | 2233 B/cell |
-| device memory, `--precision=double`: static; two passes; one pass | 2250; 2319; 2298 B/cell | 2250; 2319; 2298 B/cell |
-| device memory, LUNA, FP64 | 0.22 GB | 1.25 GB, 0.63 GB in FP32 |
-
-LUNA has the higher cell update rate in every row, and its 128³ rate moved between jobs (FP64 0.47 to 0.76). At 256³ the moving mesh takes 925 steps against LUNA's 4035, about 4.4 times fewer, but its whole step is 12 times slower.
-
-Accuracy on Sedov at 128³ (HLLC): shock radius 0.978 of the Sedov-Taylor value at 1e4 yr, L1 density error 0.075 rho0 (first order: 0.104), mass and energy conserved to 2e-16. The moving mesh needs 354 steps instead of 1642 for an L1 of 0.058 rho0. These L1 values are sampled at the mesh generators, which flatters a moving mesh. The field L1 is the fair norm: for density within r < 1.5 R_s it is 0.0629 (one pass) and 0.0648 (two passes) at 128³, and 0.0369 and 0.0377 at 256³.
-
-### 2D (`hydro_kh2d`, `hydro::FiniteVolume<2>`)
-
-![Kelvin-Helmholtz, moving against LUNA](docs/figures/kh_2d_evolution.png)
-
-Kelvin-Helmholtz of McNally, Lyra & Passy (2012) at t = 0, 1, 2.5, 4, 5, moving (two passes) against LUNA, both at N = 2048. Past t = 2.5 secondary instabilities on the moving billows set in earlier than in LUNA; this is not a converged solution in either code.
-
-![Kelvin-Helmholtz Voronoi mesh](docs/figures/kh_2d_mesh.png)
-
-The moving mesh at t = 4 (N = 512), the whole box and three nested zooms into a billow. The map is the scheme's own field with the exact Voronoi edges drawn over it.
-
-![Kelvin-Helmholtz density](docs/figures/kh_2d_density.png)
-
-Density at t = 1.0, 1.5, 2.5, 3.0 for LUNA, static and moving (N = 2048), with the differences from LUNA. Static stays close to LUNA throughout (mean |Δρ| 4e-8 at t = 1.0 to 6e-4 at t = 3.0). The moving billows no longer match past t = 1.5 (mean |Δρ| 5e-5 at t = 1.0, 0.012 at t = 2.5, 0.073 at t = 3.0).
+`hydro_sedov` (needs HDF5; on Raven `module load hdf5-serial`) runs a Sedov blast (1e51 erg, n = 1 cm⁻³, 50 pc box, 1e4 yr) and writes HDF5 snapshots.
 
 `hydro_kh2d <N> [--moving] [--integrator=one-pass|two-pass] [--bulk=<u>] [--out-times=t,...] [--stop-after=<s>] [--resume] ...` runs this test; the last two split a long run across jobs.
 
-G cell updates/s at N = 2048: LUNA 1.78, static 0.756, moving one pass 0.414, two passes 0.322; peak 693, 735 and 749 B/cell for ours. GPU seconds to reach max |e| = 0.001: LUNA 0.55, static 1.1, moving 15. Details: research_notes/stage2_2d_2026-11-05.md.
+## The scheme
 
-### 1D (`hydro_1d`, `finite_volume_1d.hpp`)
+`hydro::FiniteVolume` (`src/hydro/`) runs finite volumes on a static or moving `voronoi::Mesh`. On a moving mesh the points follow the flow with a drift towards the cell centroids, the mesh is repaired every step, and fluxes go through the moving faces. Each step uses least-squares gradients of the primitives, a MUSCL-Hancock half step, and HLLC (default) or HLL along each face normal, with one global time step (Courant factor 0.3). Order 0 is first-order Godunov. Every cell sums over its face list in a fixed order, which makes runs bit-reproducible. There are two update loops: per face (default at second order) and per cell (default at first order).
+
+On a moving mesh the default integrator is AREPO next generation's two passes: fluxes on the mesh at the start of the step, half applied, the mesh update, then fluxes on the new mesh, half applied. `--integrator=one-pass` selects the MUSCL-Hancock step of the static mesh instead. Moving-mesh numbers below name the integrator used.
+
+In 3D the default precision, moving and static, is `grad32`: gradients, limiter and face-state change in float, everything else double. `--precision=double` selects double throughout, with the bits of the old default, for reproducing old results; logs of those runs call it `default`. 2D and 1D stay double: `grad32` has not been measured in 2D, and 1D has no precision options. Results older than this change, including the 2D, 1D and accuracy figures below, are double.
 
 `hydro::FiniteVolume<1, Exec, Riemann>` on `voronoi::Mesh<1>`, static or moving, with walls (reflective, zero gradient, inflow); a wall that gas enters supplies cells. The whole step is one kernel. A static run uses Courant x V / (|v| + c) at 0.8; a moving run uses AREPO next generation's rule at 0.4 (3D stays at 0.3). Moving points are regularised as in AREPO next generation.
 
-G cell updates/s on one A100 at 1305 MHz, Sod, HLLC (hydro only is a static step, whole step a moving one at its defaults):
-
-| cells | 4,096 | 65,536 | 1,048,576 | 16,777,216 |
-|---|---|---|---|---|
-| hydro only | 0.081 | 0.948 | 2.810 | 3.226 |
-| whole moving step | 0.048 | 0.636 | 1.872 | 2.297 |
-
-Below about 1e5 cells a step is bound by launch latency, not by the kernel. Peak device memory is 144 B/cell static and 152 B/cell moving.
-
-## Figures
+## Results
 
 From `scripts/make_figures.py`, in LUNA's figure style. Setups and jobs are in [docs/measurements.md](docs/measurements.md).
+
+### 1D
 
 ![Sod density](docs/figures/sod.png)
 
@@ -168,13 +105,31 @@ Error of the reconstructed field against resolution. On Sod, moving is ahead of 
 
 GPU time to reach a given error in 1D. LUNA wins Sod and Shu-Osher, there by 7-16x: moving takes 7.5x the steps and ends with 1.47x the cells. On Woodward-Colella it is close in density and pressure, and only moving reaches a density error of 1e-3 in the ladder.
 
-![3D Yee vortex](docs/figures/vortex_3d.png)
+### 2D
 
-Convergence of the 3D Yee vortex. Moving with one pass is first order; two passes (now the default) reach order 2.2, then 1.5, and stay above static.
+![Kelvin-Helmholtz, moving against LUNA](docs/figures/kh_2d_evolution.png)
+
+Kelvin-Helmholtz of McNally, Lyra & Passy (2012) at t = 0, 1, 2.5, 4, 5, moving (two passes) against LUNA, both at N = 2048. Past t = 2.5 secondary instabilities on the moving billows set in earlier than in LUNA; this is not a converged solution in either code.
+
+![Kelvin-Helmholtz Voronoi mesh](docs/figures/kh_2d_mesh.png)
+
+The moving mesh at t = 4 (N = 512), the whole box and three nested zooms into a billow. The map is the scheme's own field with the exact Voronoi edges drawn over it.
+
+![Kelvin-Helmholtz density](docs/figures/kh_2d_density.png)
+
+Density at t = 1.0, 1.5, 2.5, 3.0 for LUNA, static and moving (N = 2048), with the differences from LUNA. Static stays close to LUNA throughout (mean |Δρ| 4e-8 at t = 1.0 to 6e-4 at t = 3.0). The moving billows no longer match past t = 1.5 (mean |Δρ| 5e-5 at t = 1.0, 0.012 at t = 2.5, 0.073 at t = 3.0).
 
 ![2D Kelvin-Helmholtz](docs/figures/kh_2d.png)
 
 Kelvin-Helmholtz after McNally, Lyra & Passy (2012): error of the growth measure against their reference curve, for N² cells. LUNA and static lead at equal N, and LUNA in GPU time. Moving with one pass stalls near 4e-4; two passes recover.
+
+### 3D
+
+![3D Yee vortex](docs/figures/vortex_3d.png)
+
+Convergence of the 3D Yee vortex. Moving with one pass is first order; two passes (now the default) reach order 2.2, then 1.5, and stay above static.
+
+Accuracy on Sedov at 128³ (HLLC): shock radius 0.978 of the Sedov-Taylor value at 1e4 yr, L1 density error 0.075 rho0 (first order: 0.104), mass and energy conserved to 2e-16. The moving mesh needs 354 steps instead of 1642 for an L1 of 0.058 rho0. These L1 values are sampled at the mesh generators, which flatters a moving mesh. The field L1 is the fair norm: for density within r < 1.5 R_s it is 0.0629 (one pass) and 0.0648 (two passes) at 128³, and 0.0369 and 0.0377 at 256³.
 
 ![Sedov 3D](docs/figures/sedov_3d.png)
 
@@ -191,6 +146,32 @@ Radial profiles at 1e4 yr against Sedov-Taylor. The moving mesh follows Sedov-Ta
 ![Sedov 3D at 256, mesh at the shell](docs/figures/sedov3d_mesh.png)
 
 A slice through the 3D mesh at 1e4 yr: (a) moving, where cells gather in the shell and open behind it; zooms into the same window, (b) moving, (c) static.
+
+## Speed
+
+Speed on one A100 at 1305 MHz, 40 steps, jittered points, LUNA in the same job; jobs and details are in [docs/measurements.md](docs/measurements.md).
+
+| G cell updates per second | 2,097,152 cells | 16,777,216 cells |
+|---|---|---|
+| moving mesh, two passes (default), `grad32` (default), HLLC, per-face loop (mesh update included) | 0.072 | 0.076 |
+| moving mesh, one pass, same | 0.091 | 0.099 |
+| static mesh, MUSCL-Hancock HLLC, `grad32`, per-face loop | 0.170 | 0.166 |
+| static mesh, MUSCL-Hancock HLL, `grad32`, per-face loop | 0.177 | |
+| static mesh, first order HLLC, per-cell loop | 0.312 | |
+| `--precision=double`: moving, two passes | 0.067 | 0.070 |
+| `--precision=double`: moving, one pass | 0.084 | 0.091 |
+| `--precision=double`: static, HLLC | 0.152 | 0.148 |
+| LUNA, MC, HLLC, Pallas, FP64 | 0.47 | 0.87 |
+| LUNA, same, FP32 | 0.68 | 1.74 |
+| device memory, static (per-face, second order), `grad32` | 2185 B/cell | 2185 B/cell |
+| device memory, moving, two passes (per-face), `grad32` | 2255 B/cell | 2255 B/cell |
+| device memory, moving, one pass (per-face), `grad32` | 2233 B/cell | 2233 B/cell |
+| device memory, `--precision=double`: static; two passes; one pass | 2250; 2319; 2298 B/cell | 2250; 2319; 2298 B/cell |
+| device memory, LUNA, FP64 | 0.22 GB | 1.25 GB, 0.63 GB in FP32 |
+
+LUNA has the higher cell update rate in every row, and its 128³ rate moved between jobs (FP64 0.47 to 0.76). At 256³ the moving mesh takes 925 steps against LUNA's 4035, about 4.4 times fewer, but its whole step is 12 times slower.
+
+### 3D against resolution and precision
 
 ![Throughput against resolution](docs/figures/throughput_scaling.png)
 
@@ -217,9 +198,44 @@ The same sweep for our precision options, against double. The default, `grad32`,
 
 Float gradients add no error floor down to the smallest L1 measured, 1e-6. Moving runs differ cell by cell because one rounding change moves the mesh; their errors against the exact solution do not change. `grad32` costs one known thing: Galilean invariance of the radial profile goes from 6e-14 to about 2e-10. `hydro_wave` holds `grad32` to double on vortex and sound, moving and static.
 
+### 1D, 2D and 3D
+
 ![Throughput in 1D, 2D and 3D](docs/figures/throughput_dimensions.png)
 
 Throughput against resolution in 1D, 2D and 3D, with LUNA, on a blast problem in each. At the largest size static hydro runs 2.66, 0.67 and 0.15 G cell updates/s, LUNA 2.96, 1.46 and 0.95: level in 1D, 2.2 times ahead in 2D, 6.4 times in 3D, in line with the faces per cell but not separated from other causes. Our 1D leads LUNA up to 4M cells. Two passes take the whole step to 0.29 in 2D and 0.07 in 3D.
+
+### 2D
+
+G cell updates/s at N = 2048: LUNA 1.78, static 0.756, moving one pass 0.414, two passes 0.322; peak 693, 735 and 749 B/cell for ours. GPU seconds to reach max |e| = 0.001: LUNA 0.55, static 1.1, moving 15. Details: research_notes/stage2_2d_2026-11-05.md.
+
+### 1D
+
+G cell updates/s on one A100 at 1305 MHz, Sod, HLLC (hydro only is a static step, whole step a moving one at its defaults):
+
+| cells | 4,096 | 65,536 | 1,048,576 | 16,777,216 |
+|---|---|---|---|---|
+| hydro only | 0.081 | 0.948 | 2.810 | 3.226 |
+| whole moving step | 0.048 | 0.636 | 1.872 | 2.297 |
+
+Below about 1e5 cells a step is bound by launch latency, not by the kernel. Peak device memory is 144 B/cell static and 152 B/cell moving.
+
+## Tests
+
+Run times are in [TESTING.md](TESTING.md). The mesh's own tests are in voronoi-cpp.
+
+| Test | Specifies |
+|---|---|
+| `hydro` | HLLC and HLL fluxes, conservation, bit-identical runs, moving-mesh invariances (bulk velocity, Galilean blast) |
+| `hydro_wave` | moving 3D step on smooth flow, both integrators: Yee's vortex and a sound wave against measured bounds |
+| `hydro2d` | 2D hydro, static and moving: uniform states, conservation, sound-wave order, Sod, Noh, a Galilean blast |
+| `hydro1d` | 1D hydro: conservation, inflow, cells from a wall with the budget through it, Sod against the exact solution; LUNA's final states of Sod, Shu-Osher and Woodward-Colella at N = 16 to 1e-12 |
+
+```sh
+ctest --test-dir build-cuda --output-on-failure
+OMP_NUM_THREADS=1 ctest --test-dir build-omp
+```
+
+CI (`.github/workflows/checks.yml`) runs clang-tidy and the CPU tests in ordinary and sanitizer builds against a pinned Serial Kokkos 5.0.2, with the submodule checked out. It does not run GPU jobs.
 
 ## Limitations and open items
 
