@@ -3,7 +3,7 @@
 //   roof_peak [fp|stream|chase|all] [--gb=<stream size>] [--chase-gb=<largest chase array>]
 //
 // fp: FP64 in registers, no memory: FMA, add, multiply, divide and square root on eight
-// registers per thread. stream: read, copy, triad, write on arrays far larger than L2.
+// registers per thread, then the same in FP32. stream: read, copy, triad, write on arrays far larger than L2.
 // chase: a random cycle (Sattolo, 256 byte stride, every load depends on the one before)
 // on arrays from 64 KiB up: one thread gives the load-to-use latency by level, a million
 // threads the random loads per second of the whole GPU. Fences around every kernel; the
@@ -36,17 +36,17 @@ double best_seconds(const Kernel& kernel) {
 }
 
 // Eight accumulators, all live, written once per thread at the end.
-template <class Op>
+template <class T = double, class Op>
 void arithmetic(const char* name, long threads, int iterations, double flop_per_op, Op op) {
-    Kokkos::View<double*, Memory> sink("roof::sink", threads);
+    Kokkos::View<T*, Memory> sink("roof::sink", threads);
     const double seconds = best_seconds([&] {
         Kokkos::parallel_for(
             name, Kokkos::RangePolicy<Exec>(0, threads), KOKKOS_LAMBDA(long t) {
-                double a[8];
-                for (int r = 0; r < 8; ++r) a[r] = 1.0 + 1e-9 * static_cast<double>(t + r);
+                T a[8];
+                for (int r = 0; r < 8; ++r) a[r] = T(1) + T(1e-6) * static_cast<T>(r) + T(1e-9) * static_cast<T>(t);
                 for (int it = 0; it < iterations; ++it)
                     for (int r = 0; r < 8; ++r) a[r] = op(a[r]);
-                double sum = 0;
+                T sum = 0;
                 for (int r = 0; r < 8; ++r) sum += a[r];
                 sink(t) = sum;
             });
@@ -64,6 +64,10 @@ void fp() {
     arithmetic("roof::mul", threads, 4096, 1, KOKKOS_LAMBDA(double x) { return x * m; });
     arithmetic("roof::div", threads, 256, 1, KOKKOS_LAMBDA(double x) { return c / x + m; });
     arithmetic("roof::sqrt", threads, 256, 1, KOKKOS_LAMBDA(double x) { return Kokkos::sqrt(x) + c; });
+    const float mf = 0.999999f, cf = 1e-7f;
+    arithmetic<float>("roof::fma32", threads, 4096, 2, KOKKOS_LAMBDA(float x) { return x * mf + cf; });
+    arithmetic<float>("roof::add32", threads, 4096, 1, KOKKOS_LAMBDA(float x) { return x + cf; });
+    arithmetic<float>("roof::mul32", threads, 4096, 1, KOKKOS_LAMBDA(float x) { return x * mf; });
 }
 
 void stream(double gb) {

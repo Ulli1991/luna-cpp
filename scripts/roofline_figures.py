@@ -118,21 +118,21 @@ def fig_scaling(ours, luna, memory, l2_cells=None):
     x = [ours[s, "static"]["n"] for s in sides]
     top.set_xticks([s ** 3 for s in sides], [f"${s}^3$" for s in sides])
     top.tick_params(axis="x", which="minor", bottom=False, top=False)
-    top.loglog(x, [ours[s, "static"]["hydro"] for s in sides], color=RED, marker="s", ms=6, label="hydro, static")
-    top.loglog(x, [ours[s, "two-pass"]["hydro"] for s in sides], color=GREEN, marker="^", ms=7, ls=(0, (4, 2)), label="hydro, two passes")
-    top.loglog(x, [ours[s, "two-pass"]["mesh"] for s in sides], color=GREY, marker="v", ms=6, label="mesh only")
-    top.loglog(x, [ours[s, "one-pass"]["step"] for s in sides], color=BLUE, marker="o", ms=5, ls=(0, (4, 2)), label="whole moving step, one pass")
-    top.loglog(x, [ours[s, "two-pass"]["step"] for s in sides], color=GREEN, marker="D", ms=5, label="whole moving step, two passes")
+    top.loglog(x, [ours[s, "static"]["hydro"] / 1e3 for s in sides], color=RED, marker="s", ms=6, label="hydro, static")
+    top.loglog(x, [ours[s, "two-pass"]["hydro"] / 1e3 for s in sides], color=GREEN, marker="^", ms=7, ls=(0, (4, 2)), label="hydro, two passes")
+    top.loglog(x, [ours[s, "two-pass"]["mesh"] / 1e3 for s in sides], color=GREY, marker="v", ms=6, label="mesh only")
+    top.loglog(x, [ours[s, "one-pass"]["step"] / 1e3 for s in sides], color=BLUE, marker="o", ms=5, ls=(0, (4, 2)), label="whole moving step, one pass")
+    top.loglog(x, [ours[s, "two-pass"]["step"] / 1e3 for s in sides], color=GREEN, marker="D", ms=5, label="whole moving step, two passes")
     lx = [s ** 3 for s in sorted(luna)]
-    top.loglog(lx, [statistics.median(luna[s]) for s in sorted(luna)], color="black", marker="o", ms=5, label="LUNA (MC, Pallas), median")
-    fast = [max(luna[s]) for s in sorted(luna)]
+    top.loglog(lx, [statistics.median(luna[s]) / 1e3 for s in sorted(luna)], color="black", marker="o", ms=5, label="LUNA (MC, Pallas), median")
+    fast = [max(luna[s]) / 1e3 for s in sorted(luna)]
     top.loglog(lx, fast, color="black", ls="none", marker="_", ms=9)
-    top.set_ylabel("M cell updates/s")
+    top.set_ylabel("G cell updates/s")
     top.text(0.03, 0.95, "1 cell update = 7.95 face updates", transform=top.transAxes, va="top", fontsize=10.5)
     # From the DRAM bytes per cell by size (notes): all in L2 at 24^3, all in DRAM at 48^3.
     for ax in (top, low):
         ax.axvspan(24 ** 3, 48 ** 3, color="0.90", lw=0, zorder=0)
-    top.text(32 ** 3, 240, "L2 to DRAM", ha="center", fontsize=10.5)
+    top.text(32 ** 3, 0.24, "L2 to DRAM", ha="center", fontsize=10.5)
     decorate(top)
     legend(top, loc="lower right", fontsize=10.5, ncol=1)
     low.loglog(x, [ours[s, "two-pass"]["gpu_MB"] / 1e3 for s in sides], color=GREEN, marker="D", ms=5, label="ours, two passes, GPU in use")
