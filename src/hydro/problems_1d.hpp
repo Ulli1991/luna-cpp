@@ -45,8 +45,16 @@ inline State<1> woodward_colella(double a, double b) {
     return {1.0, 0.0, p / (gamma_gas - 1)};
 }
 
+// A centred blast on the unit line, as LUNA's Sedov-Blast-3D without units (ic_generation/sedov3d.py, Params): rho 1, P 1e-2, energy
+// 0.5 in the two cells next to the centre, gas at rest. gamma is this file's 1.4, LUNA's run takes the same (scripts/luna_sedov_dims.py).
+inline State<1> sedov(double a, double b) {
+    const double h = b - a, E = 0.5, ambient = 1e-2 / (gamma_gas - 1);
+    return {1.0, 0.0, ambient + (std::abs(0.5 * (a + b) - 0.5) < h ? E / (2 * h) : 0.0)};
+}
+
 inline Problem problem(const std::string& name) {
     const Walls outflow{Wall::outflow, Wall::outflow};
+    if (name == "sedov") return {1.0, 0.0, 1.0, outflow, sedov};
     if (name == "sod") return {1.0, 0.0, 0.25, outflow, sod};
     if (name == "shu-osher") return {10.0, -5.0, 1.8, outflow, shu_osher};
     if (name == "woodward-colella")

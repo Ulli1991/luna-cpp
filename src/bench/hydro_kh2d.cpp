@@ -69,7 +69,7 @@ struct Options {
     hydro::Integrator integrator = hydro::Integrator::one_pass;
     hydro::Limiter limiter = hydro::Limiter::face_centroid;
     hydro::Update update = hydro::Update::per_face;
-    std::string out, riemann = "hllc", dt = "luna";
+    std::string out, riemann = "hllc", dt = "luna", problem = "kh";
 };
 
 // McNally eq. 1 for y in [0, 1), mirrored about 1/2.
@@ -173,7 +173,29 @@ int run(const Options& o) {
             Kokkos::deep_copy(positions, mesh.positions());
             auto centroids = Kokkos::create_mirror_view(mesh.centroid());
             Kokkos::deep_copy(centroids, mesh.centroid());
-            for (int i = 0; i < n; ++i) {
+            // --problem=sedov: a centred blast as LUNA's Sedov-Blast-3D without units (rho 1, P 1e-2, energy 0.5), gas at rest: the energy in the four
+            // cells nearest the centre (hydro_sedov's rule: the nearest cells, the volume of 2^D lattice cells).
+            std::vector<int> nearest;
+            if (o.problem == "sedov") {
+                nearest.resize(n);
+                std::iota(nearest.begin(), nearest.end(), 0);
+                auto r2 = [&](int i) {
+                    const double dx = positions(i, 0) + centroids(i, 0) - 0.5, dy = positions(i, 1) + centroids(i, 1) - 0.5;
+                    return dx * dx + dy * dy;
+                };
+                std::partial_sort(nearest.begin(), nearest.begin() + 4, nearest.end(), [&](int a, int b) { return r2(a) < r2(b) || (r2(a) == r2(b) && a < b); });
+                nearest.resize(4);
+                for (int i = 0; i < n; ++i) {
+                    q(i, 0) = volume(i);
+                    q(i, 1) = 0;
+                    q(i, 2) = 0;
+                    q(i, 3) = 1e-2 / (gas_gamma - 1) * volume(i);
+                }
+                double deposited = 0;
+                for (int i : nearest) deposited += volume(i);
+                for (int i : nearest) q(i, 3) += 0.5 * volume(i) / deposited;
+            }
+            for (int i = 0; i < n && o.problem == "kh"; ++i) {
                 const double wrapped = positions(i, 1) + centroids(i, 1);
                 const double px = positions(i, 0) + centroids(i, 0), py = wrapped - std::floor(wrapped);
                 const double rho = profile(py, 1.0, 2.0), vx = profile(py, 0.5, -0.5) + o.bulk;
@@ -187,7 +209,7 @@ int run(const Options& o) {
             Kokkos::deep_copy(fv.state(), q);
         }
         series.clear();
-        const Mode start = mode_amplitude(exec, fv, mesh, o.moving);
+        const Mode start = mode_amplitude(exec, fv, mesh, o.moving);  // on the blast: harmless numbers
         series.push_back({0.0, start.M, start.K});
         double t = 0, wall = 0;
         long long steps = 0;
@@ -292,6 +314,7 @@ int main(int argc, char** argv) {
     o.n = std::atoi(argv[1]);
     o.moving = has(argc, argv, "--moving");
     o.phases = has(argc, argv, "--phases");
+    o.problem = flag(argc, argv, "--problem", "kh");
     o.memory = has(argc, argv, "--memory");
     o.order = std::stoi(flag(argc, argv, "--order", "1"));
     const std::string integrator = flag(argc, argv, "--integrator", "");
