@@ -38,13 +38,13 @@ case "$dim" in
     done
     ;;
 2)
-    sides="256 512 1024 2048 4096 5792 8192"
+    sides="256 512 1024 2048 4096 5792"
     for n in $sides; do
         echo "== ours $n static $(date +%T)"
-        "$BIN/hydro_kh2d" "$n" --problem=sedov --jitter=0.1 --steps=40 --repeats=1 --phases --memory 2>&1 | grep -E "$keep" | cut -c1-300
+        "$BIN/hydro_kh2d" "$n" --problem=sedov --jitter=0.1 --steps=40 --repeats=2 --phases --memory 2>&1 | grep -E "$keep" | cut -c1-300
         for i in one-pass two-pass; do
             echo "== ours $n $i $(date +%T)"
-            "$BIN/hydro_kh2d" "$n" --problem=sedov --jitter=0.1 --moving --integrator="$i" --dt=arepo --courant=0.3 --steps=40 --repeats=1 --phases --memory 2>&1 | grep -E "$keep" | cut -c1-300
+            "$BIN/hydro_kh2d" "$n" --problem=sedov --jitter=0.1 --moving --integrator="$i" --dt=arepo --courant=0.3 --steps=40 --repeats=2 --phases --memory 2>&1 | grep -E "$keep" | cut -c1-300
         done
     done
     ;;

@@ -135,6 +135,19 @@ ladder)
             done
         done
     done
+    # LUNA on the same Sedov and GPU: Pallas, MC, HLLC, FP64 and FP32, two rounds, 200 steps, median of the perf lines.
+    module purge
+    module load gcc/13 cuda/12
+    cd /raven/u/uli/LUNA
+    for round in 1 2; do
+        for x64 in 1 0; do
+            for side in ${SIDES:-32 48 64 96 128 192 256}; do
+                echo "== luna $side x64=$x64 round $round $(date +%T)"
+                "$HOME/jax-env/bin/python" -u -m scripts.validation.runs.sedov3d_run nx="$side" ORDER=1 LIMITER=1 riemann_solver=hllc enable_x64=$x64 hydro_kernel=pallas \
+                    write_snapshots=0 output_dir="$OUT/luna_$job" max_steps=200 2>&1 | grep -E "perf =|Performance|Using MUSCL|rror" | cut -c1-120
+            done
+        done
+    done
     ;;
 presetroof)
     side="$1"

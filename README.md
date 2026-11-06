@@ -230,6 +230,10 @@ Roofline, one A100: every kernel of the hydro and mesh against the measured roof
 
 ![Roofline](docs/figures/roofline.png)
 
+Sedov against resolution in 1D, 2D and 3D on one A100: hydro static, hydro two passes (2D, 3D), mesh only, whole moving step, LUNA (MC, Pallas, FP64; median of the perf lines of three rounds), peak memory, G cell updates/s. 1D job 31953276 and 3D job 31953278 at 1305 MHz, 2D job 31953467 at 1095 MHz. research_notes/profile_2026-11-06.md.
+
+![Sedov against resolution by dimension](docs/figures/throughput_dimensions.png)
+
 ## Limitations and open items
 
 - The hydro step is not yet at its target (0.3 G cell updates/s static, 0.15 G the whole two-pass step): on the A100 at 128³
