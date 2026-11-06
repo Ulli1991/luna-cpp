@@ -207,6 +207,14 @@ Kelvin-Helmholtz after McNally, Lyra & Passy (2012), N^2 cells, one A100 at 1305
 
 Sedov 3D, 1e51 erg, n = 1 cm^-3, 50 pc box, 1e4 yr: a shock test that cannot rank schemes, order below 1 for every code (0.66 LUNA minmod, 0.78 moving, n = 128 to 256). Left: volume-weighted shells at 128^3 with zooms on the shell and the shock front, markers are shells, not cells, branch dim-limiters, jobs 31918879 (moving), 31918880 (static), 31918732 (LUNA). Right: field L1 over r < 1.5 R_s of the piecewise-constant field, not sampled at generators; older code, jobs 31879294, 31879807 (LUNA minmod 128-448, moving 64-256, 256 with the per-cell loop, static 64-192), LUNA MC 128 and 256 from dim-limiters. Ours: HLLC, jittered, Courant 0.3, face limiter; moving is one pass in all these runs, older than the two-pass default.
 
+Roofline, one A100: every kernel of the hydro and mesh against the measured roofs (FMA 7.43 TFLOP/s at 1095 MHz, 8.85 at 1305; STREAM triad 1.40 TB/s), 128^3 and 256^3, Sedov jittered, HLLC, double. Stars: the whole step. `update` is at the bandwidth roof, the gradient sweep latency-bound 3-4 x below its own. research_notes/roofline_2026-11-05.md.
+
+![Roofline](docs/figures/roofline.png)
+
+Throughput against cells, one A100 at 1095 MHz, 40 steps, with LUNA (MC, Pallas, FP64; median of the perf lines of three rounds) and peak memory. Flat from 96^3 to 256^3; below 64^3 the fixed cost per step rules, and the change from L2 to DRAM barely shows. Same notes.
+
+![Throughput against cells](docs/figures/throughput_scaling.png)
+
 ## Limitations and open items
 
 - The hydro step is not yet at its target (~300 M cell updates/s): on the A100 at 128^3 double precision runs at
@@ -244,10 +252,10 @@ Every test in the suite reports accuracy per cost: GPU-seconds to a target error
 
 ## Repository layout
 
-- `src/hydro/`: the hydro (header-only). `src/bench/`: `hydro_sedov`, `hydro_1d`, `hydro_wave3d`. `src/test/`: the tests,
+- `src/hydro/`: the hydro (header-only). `src/bench/`: `hydro_sedov`, `hydro_1d`, `hydro_wave3d`, `roof_peak`. `src/test/`: the tests,
   `exact_riemann.hpp`, `luna_1d_values.hpp`.
 - `extern/voronoi-cpp/`: the mesh library, pinned submodule.
-- `scripts/`: `hydro_a100.sh`, `hydro_speed_a100.sh`, `dim1d_a100.sh`, `two_pass_a100.sh`, `snapshot_hash.sh`, `compare_1d.py`,
+- `scripts/`: `hydro_a100.sh`, `hydro_speed_a100.sh`, `dim1d_a100.sh`, `two_pass_a100.sh`, `roofline_a100.sh`, `roofline_*.py`, `snapshot_hash.sh`, `compare_1d.py`,
   `hydro_sedov_compare.py`, `sedov_field_l1.py`, `norm3d.py`, `luna_*.py`, `make_figures.py`, `figstyle.py`, `lint_cpp.sh`.
 - `docs/figures/`: the figures.
 - `research_notes/`, `reports/`: status notes.

@@ -53,6 +53,7 @@ endfunction()
 
 hydro_program(luna_hydro_1d hydro_1d src/bench/hydro_1d.cpp)
 hydro_program(luna_hydro_wave3d hydro_wave3d src/bench/hydro_wave3d.cpp)
+hydro_program(luna_roof_peak roof_peak src/bench/roof_peak.cpp)
 # Snapshots need HDF5.
 if(HDF5_FOUND)
     hydro_program(luna_hydro_sedov hydro_sedov src/bench/hydro_sedov.cpp)
