@@ -183,6 +183,7 @@ struct Options {
     double bulk = 0;
     long long max_steps = 0;
     Box box{1.0};
+    voronoi::Layout layout;  // the mesh's memory layout (--curve, --every, --far, --owner-faces, --owner-bit)
 };
 
 // The whole run with the hydro's precision policy P (the mesh carries float face rows if P asks for them) and Riemann solver R.
@@ -201,6 +202,7 @@ void run(const Options& o, Points points) {
 
     Kokkos::Timer timer;
     Mesh mesh(exec, box);
+    mesh.set_layout(o.layout);
     {
         if (!o.input_order) points = morton_order(points, box);
         const Positions x = to_device(points);
@@ -362,7 +364,7 @@ void run(const Options& o, Points points) {
     std::cout << "fallbacks: total=" << fallbacks << " steps_with=" << steps_with_fallbacks << " most_in_a_step=" << most_fallbacks
               << " face_sides_per_step=" << 2 * static_cast<long long>(mesh.faces()) << "\n";
     const hydro::MeshStats& ms = fv.mesh_stats();
-    std::cout << "mesh_updates: updates=" << ms.updates << " rebuilds=" << ms.rebuilds << " stuck=" << ms.stuck
+    std::cout << "mesh_updates: updates=" << ms.updates << " rebuilds=" << ms.rebuilds << " resorts=" << ms.resorts << " stuck=" << ms.stuck
               << " host_flips=" << ms.host_flips << " device_flips=" << ms.device_flips << "\n";
     auto rate = [&](double ms) { return ms > 0 ? n / (ms * 1e-3) / 1e6 : 0.0; };
     std::cout << "phases_ms_median: primitives=" << median(prim_ms) << " sweep=" << median(sweep_ms) << " fluxes=" << median(flux_ms)
@@ -415,7 +417,8 @@ int main(int argc, char** argv) {
         std::cerr << "usage: hydro_sedov <side> <jittered|uniform> [--order=0|1] [--update=cell|face] [--limiter=face|none]"
                      " [--riemann=hllc|hll] [--precision=default|double|grad32|grad16|mixed|low]"
                      " [--moving] [--bulk=km/s] [--no-blast] [--box=fx,fy,fz] [--out=dir]"
-                     " [--snapshots=10] [--steps=max] [--input-order] [--memory] [--gradients] [--cold=f]\n";
+                     " [--snapshots=10] [--steps=max] [--input-order] [--memory] [--gradients] [--cold=f]"
+                     " [--curve=morton|hilbert|moore|gray|row|rcm] [--every=k] [--far=share] [--owner-faces] [--owner-bit]\n";
         return 2;
     }
     if (flag(argc, argv, "--memory", "") == "1") DeviceMemory::start();
@@ -439,6 +442,14 @@ int main(int argc, char** argv) {
     o.gradients = flag(argc, argv, "--gradients", "") == "1";
     o.max_steps = std::stoll(flag(argc, argv, "--steps", "0"));
     o.input_order = flag(argc, argv, "--input-order", "") == "1";
+    const std::map<std::string, voronoi::Curve> curves = {{"morton", voronoi::Curve::morton}, {"hilbert", voronoi::Curve::hilbert},
+                                                          {"moore", voronoi::Curve::moore},   {"gray", voronoi::Curve::gray},
+                                                          {"row", voronoi::Curve::row_major}, {"rcm", voronoi::Curve::rcm}};
+    if (const std::string curve = flag(argc, argv, "--curve", ""); !curve.empty()) o.layout.curve = curves.at(curve);
+    o.layout.every = std::stoi(flag(argc, argv, "--every", "0"));
+    o.layout.far = std::stod(flag(argc, argv, "--far", "0"));
+    o.layout.owner_faces = flag(argc, argv, "--owner-faces", "") == "1";
+    o.layout.owner_bit = flag(argc, argv, "--owner-bit", "") == "1";
     // The periodic box: --box=fx,fy,fz times 50 pc (a cube by default); the lattice keeps about equal spacings per axis.
     const Sedov sedov;
     const std::string shape_arg = flag(argc, argv, "--box", "1,1,1");

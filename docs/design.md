@@ -131,6 +131,7 @@ The Sedov-Taylor blast of LUNA's `scripts/validation/runs/sedov3d_run.py` on the
                 [--moving] [--bulk=<km/s>] [--no-blast] [--box=fx,fy,fz] [--out=<dir>]
                 [--snapshots=10] [--steps=<max>] [--input-order] [--memory] [--gradients]
                 [--cold=f]
+                [--curve=hilbert|morton|moore|gray|row|rcm] [--every=k] [--far=share] [--owner-faces] [--owner-bit]
 
 side³ generating points in a 50 pc periodic box (jittered: a lattice moved by up to 0.1 spacings; uniform: uniform random). AREPO units (kpc, 1e10 Msun, km/s), gamma 5/3, n = 1 cm⁻³, T = 1e4 K, 1e51 erg into the cells nearest the centre whose volumes add up closest to LUNA's 8 central cells at the same resolution (8 (L / side)³), as extra pressure (gamma - 1) E / V_deposit over their actual volume V_deposit; run to 1e4 yr.
 
@@ -144,6 +145,7 @@ side³ generating points in a 50 pc periodic box (jittered: a lattice moved by u
 - `--limiter`: `hydro::Limiter`, default face. `--riemann`: HLLC (default, as LUNA) or HLL. `--precision`: the hydro's precision policy (default `grad32`; `double` is double throughout).
 - `--cold`: multiplies the background pressure by f, a larger contrast at the blast.
 - `--no-blast`: no blast, a uniform stream (with `--bulk`), printing its largest deviation from uniform.
+- `--curve`, `--every`, `--far`, `--owner-faces`, `--owner-bit`: the mesh's `voronoi::Layout` (all off by default). After a re-sort `FiniteVolume::move` renumbers Q, positions, point velocities and, in a step on both meshes, the old centroids and pass 1's cell rows (`follow_resort`); the mesh line counts the re-sorts.
 - Prints per step phase medians and cell updates per second and a checksum of the final state, positions and volumes (bits), the face sides whose extrapolation fell back to the cell state (total, steps with any, most in one step) and what the mesh updates did. `--memory` adds device memory (Kokkos allocations) per phase.
 
 ### hydro_kh2d
