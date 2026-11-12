@@ -52,6 +52,7 @@ endfunction()
 hydro_program(luna_hydro_1d hydro_1d src/bench/hydro_1d.cpp)
 hydro_program(luna_hydro_wave3d hydro_wave3d src/bench/hydro_wave3d.cpp)
 hydro_program(luna_hydro_kh2d hydro_kh2d src/bench/hydro_kh2d.cpp)
+hydro_program(luna_hydro_wave2d_fp32 hydro_wave2d_fp32 src/bench/hydro_wave2d_fp32.cpp)
 # device_memory.hpp is the library's.
 target_include_directories(luna_hydro_kh2d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/extern/voronoi-cpp/src/bench)
 # Snapshots need HDF5.

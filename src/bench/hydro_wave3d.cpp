@@ -126,5 +126,8 @@ int main(int argc, char** argv) {
     if (precision == "double") return run<hydro::Precision<>>(argc, argv);
     if (precision == "grad32") return run<hydro::Grad32>(argc, argv);
     if (precision == "grad16") return run<hydro::Precision<double, void, hydro::Half>>(argc, argv);
-    throw std::invalid_argument("hydro_wave3d: --precision=default|double|grad32|grad16");
+    if (precision == "geo32") return run<hydro::Precision<float>>(argc, argv);
+    if (precision == "mixed") return run<hydro::Precision<float, void, float, float>>(argc, argv);
+    if (precision == "low") return run<hydro::Precision<float, void, hydro::Half, float, float>>(argc, argv);
+    throw std::invalid_argument("hydro_wave3d: --precision=default|double|grad32|grad16|geo32|mixed|low");
 }

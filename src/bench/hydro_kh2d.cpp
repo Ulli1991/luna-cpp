@@ -105,9 +105,9 @@ Mode mode_amplitude(const Exec& exec, const Fv& fv, const Mesh& mesh, bool movin
 
 // The whole benchmark for one Riemann solver (HLLC or HLL); returns 0, or 2 if --repeats gave different hashes.
 // Used by: main.
-template <class Riemann>
+template <class Riemann, class P = hydro::Precision<>>
 int run(const Options& o) {
-    using Fv = hydro::FiniteVolume<2, Exec, Riemann>;
+    using Fv = hydro::FiniteVolume<2, Exec, Riemann, P>;
     using Mesh = typename Fv::Mesh;
     using X = Kokkos::View<double* [2], Memory>;
     Exec exec;
@@ -358,5 +358,9 @@ int main(int argc, char** argv) {
         for (std::string when; std::getline(times, when, ',');) o.out_times.push_back(std::stod(when));
     }
     if (o.memory) DeviceMemory<Memory>::start();
+    const std::string precision = flag(argc, argv, "--precision", "double");  // probe-fp32: float geometry presets
+    if (precision == "geo32") return run<hydro::HLLC, hydro::Precision<float>>(o);
+    if (precision == "mixed") return run<hydro::HLLC, hydro::Precision<float, void, float, float>>(o);
+    if (precision == "low") return run<hydro::HLLC, hydro::Precision<float, void, hydro::Half, float, float>>(o);
     return o.riemann == "hll" ? run<hydro::HLL>(o) : run<hydro::HLLC>(o);
 }
