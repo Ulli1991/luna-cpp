@@ -435,20 +435,22 @@ public:
         // The limiter at one face point rg (offset from the centroid): scales grad so W_i + grad . rg stays in [lo, hi].
         KOKKOS_INLINE_FUNCTION static void limit(const State& Wi, const hydro::Vec<D, G>& rg, const G (&lo)[V], const G (&hi)[V],
                                                  Gradient<D, G>& grad) {
+            for (int v = 0; v < V; ++v) limit_one(Wi[v], rg, lo[v], hi[v], grad[v]);
+        }
+        // The limiter of one variable: Wi, lo, hi and g are W_i, the bounds and the gradient of that variable.
+        KOKKOS_INLINE_FUNCTION static void limit_one(double Wi, const hydro::Vec<D, G>& rg, G lo, G hi, hydro::Vec<D, G>& g) {
             constexpr bool exact = std::is_same_v<G, double>;
-            for (int v = 0; v < V; ++v) {
-                const G dp = dot(grad[v], rg);
-                if constexpr (exact) {
-                    if (dp > 0 && Wi[v] + dp > hi[v])
-                        grad[v] = grad[v] * (hi[v] > Wi[v] ? (hi[v] - Wi[v]) / dp : 0.0);
-                    else if (dp < 0 && Wi[v] + dp < lo[v])
-                        grad[v] = grad[v] * (lo[v] < Wi[v] ? (lo[v] - Wi[v]) / dp : 0.0);
-                } else {
-                    if (dp > 0 && dp > hi[v])
-                        grad[v] = grad[v] * (hi[v] > 0 ? hi[v] / dp : G(0));
-                    else if (dp < 0 && dp < lo[v])
-                        grad[v] = grad[v] * (lo[v] < 0 ? lo[v] / dp : G(0));
-                }
+            const G dp = dot(g, rg);
+            if constexpr (exact) {
+                if (dp > 0 && Wi + dp > hi)
+                    g = g * (hi > Wi ? (hi - Wi) / dp : 0.0);
+                else if (dp < 0 && Wi + dp < lo)
+                    g = g * (lo < Wi ? (lo - Wi) / dp : 0.0);
+            } else {
+                if (dp > 0 && dp > hi)
+                    g = g * (hi > 0 ? hi / dp : G(0));
+                else if (dp < 0 && dp < lo)
+                    g = g * (lo < 0 ? lo / dp : G(0));
             }
         }
 
@@ -526,35 +528,63 @@ public:
         }
     };
 
-    // Sweep at order 1 by teams (as fused()): T list entries at a time gathered into shared slots by T threads, then each
-    // cell's thread sums its fit and applies the limiter in list order with Sweep's arithmetic, so the bits are Sweep's.
-    // Used by: sweep(); fixes the dependent-load latency of one thread walking its list.
+    // Sweep at order 1 by teams: T threads gather T list entries at a time into shared slots, then each sum of the fit (an
+    // entry of M or b, a bound) is one thread's loop over the cell's entries in list order, as in Sweep, so the bits are Sweep's.
+    // Used by: sweep(); one thread walking its list waits on dependent loads.
     template <bool Moving>
     struct TeamSweep {
         using Team = typename Kokkos::TeamPolicy<ExecSpace>::member_type;
         using Shared = typename ExecSpace::scratch_memory_space;
+        static constexpr int U = D + 1, NM = U * (U + 1) / 2, NG = NM + V * U + 2 * V, ND = 3;
         using Doubles = Kokkos::View<double*, Shared, Unmanaged>;
         using Rows = Kokkos::View<double* [V], Kokkos::LayoutRight, Shared, Unmanaged>;
         using GRows = Kokkos::View<G* [D], Kokkos::LayoutRight, Shared, Unmanaged>;
+        using GSums = Kokkos::View<G**, Kokkos::LayoutRight, Shared, Unmanaged>;
+        using DSums = Kokkos::View<double**, Kokkos::LayoutRight, Shared, Unmanaged>;
+        using Ints = Kokkos::View<int*, Shared, Unmanaged>;
         Sweep<Moving, true> s;
         int T, C, n;
 
-        static std::size_t shmem(int T) { return 2 * Doubles::shmem_size(T) + Rows::shmem_size(T) + 2 * GRows::shmem_size(T); }
+        static std::size_t shmem(int T, int C) {
+            return 2 * Doubles::shmem_size(T) + Rows::shmem_size(T) + 2 * GRows::shmem_size(T) + GSums::shmem_size(C, NG) +
+                   DSums::shmem_size(C, ND) + Ints::shmem_size(C + 1) + GSums::shmem_size(C, V * D);
+        }
+        // Row p and column q of the fit's sum a < NM (upper triangle of M, row by row).
+        KOKKOS_INLINE_FUNCTION static void pair(int a, int& p, int& q) {
+            p = 0;
+            while (a >= U - p) a -= U - p++;
+            q = p + a;
+        }
 
         KOKKOS_INLINE_FUNCTION void operator()(const Team& team) const {
             constexpr bool exact = std::is_same_v<G, double>;
-            constexpr int U = D + 1;
+            constexpr G largest = Kokkos::Experimental::finite_max_v<G>;
             const Geometry& geo = s.geo;
             const Doubles mag(team.team_scratch(0), T), angle(team.team_scratch(0), T);
             const Rows Wj(team.team_scratch(0), T);
             const GRows between(team.team_scratch(0), T), offset(team.team_scratch(0), T);
-            const int t = team.team_rank(), c0 = team.league_rank() * C, c1 = Kokkos::min(c0 + C, n);
-            const int e0 = geo.start(c0), e1 = geo.start(c1), i = c0 + t;
-            const bool mine = t < C && i < c1, one_round = e1 - e0 <= T;
-            const int k0 = mine ? geo.start(i) : 0, k1 = mine ? geo.start(i + 1) : 0;
-            // Entry k of cell c into slot t; fit: the fit's terms too, else only the limiter's.
+            const int t = team.team_rank(), c0 = team.league_rank() * C, nc = Kokkos::min(C, n - c0);
+            const GSums gs(team.team_scratch(0), C, NG), grads(team.team_scratch(0), C, V * D);
+            const DSums ds(team.team_scratch(0), C, ND);
+            const Ints start(team.team_scratch(0), C + 1);
+            for (int c = t; c <= nc; c += T) start(c) = geo.start(c0 + c);
+            for (int a = t; a < nc * NG; a += T) {
+                const int r = a % NG - NM - V * U;
+                gs(a / NG, a % NG) = r < 0 ? G(0) : r < V ? largest : -largest;
+            }
+            for (int a = t; a < nc * ND; a += T)
+                ds(a / ND, a % ND) = a % ND == 1 ? Kokkos::Experimental::infinity_v<double> : 0.0;
+            team.team_barrier();
+            const int e0 = start(0), e1 = start(nc);
+            const bool one_round = e1 - e0 <= T;
+            // Entry k into slot t; fit: the fit's terms too, else only the limiter's.
             auto gather = [&](int k, bool fit) {
-                const int c = cell_of(geo, k, c0, c1), f = geo.face_at(k);
+                int lo = 0, hi = nc;
+                while (hi - lo > 1) {
+                    const int mid = (lo + hi) / 2;
+                    if (start(mid) <= k) lo = mid; else hi = mid;
+                }
+                const int c = c0 + lo, f = geo.face_at(k);
                 const Vec a = geo.area_of(f);
                 mag(t) = Kokkos::sqrt(dot(a, a));
                 const Vec r = geo.face_offset(f, c);
@@ -567,64 +597,106 @@ public:
                 for (int p = 0; p < D; ++p) between(t, p) = static_cast<G>(b[p]);
                 for (int v = 0; v < V; ++v) Wj(t, v) = s.prim(j, v);
             };
-            State Wi{};
-            if (mine) Wi = primitive_row(s.prim, i);
-            double surface = 0, smallest_face = Kokkos::Experimental::infinity_v<double>, max_angle = 0;
-            Gradient<D, G> grad;
-            G lo[V], hi[V];
-            for (int v = 0; v < V; ++v) {
-                grad[v] = hydro::Vec<D, G>{};
-                lo[v] = Kokkos::Experimental::finite_max_v<G>;
-                hi[v] = -Kokkos::Experimental::finite_max_v<G>;
-            }
-            G M[U][U] = {};
-            G b[V][U] = {};
             for (int base = e0; base < e1; base += T) {
                 if (base + t < e1) gather(base + t, true);
                 team.team_barrier();
-                for (int e = Kokkos::max(k0, base) - base; e < Kokkos::min(k1, base + T) - base; ++e) {
-                    const double magnitude = mag(e);
-                    surface += magnitude;
-                    smallest_face = Kokkos::fmin(smallest_face, magnitude);
-                    if constexpr (Moving) max_angle = Kokkos::fmax(max_angle, angle(e));
-                    G X[U];
-                    X[0] = 1;
-                    for (int p = 1; p < U; ++p) X[p] = between(e, p - 1);
-                    const G w = static_cast<G>(magnitude);
-                    for (int p = 0; p < U; ++p)
-                        for (int q = p; q < U; ++q) M[p][q] += w * X[p] * X[q];
+                for (int task = t; task < nc * (NG + ND); task += T) {
+                    const int c = task / (NG + ND), a = task % (NG + ND);
+                    const int from = Kokkos::max(start(c), base) - base, to = Kokkos::min(start(c + 1), base + T) - base;
+                    if (a >= NG) {
+                        double sum = ds(c, a - NG);
+                        for (int e = from; e < to; ++e) {
+                            if (a == NG) sum += mag(e);
+                            else if (a == NG + 1) sum = Kokkos::fmin(sum, mag(e));
+                            else if (Moving) sum = Kokkos::fmax(sum, angle(e));
+                        }
+                        ds(c, a - NG) = sum;
+                        continue;
+                    }
+                    G sum = gs(c, a);
+                    if (a < NM) {
+                        int p, q;
+                        pair(a, p, q);
+                        for (int e = from; e < to; ++e) {
+                            const G w = static_cast<G>(mag(e));
+                            const G Xp = p == 0 ? G(1) : between(e, p - 1), Xq = q == 0 ? G(1) : between(e, q - 1);
+                            sum += w * Xp * Xq;
+                        }
+                    } else {
+                        const int r = a - NM, v = r < V * U ? r / U : (r - V * U) % V, p = r % U;
+                        const double Wi = s.prim(c0 + c, v);
+                        for (int e = from; e < to; ++e) {
+                            const double dW = Wj(e, v) - Wi;
+                            if (r < V * U) {
+                                const G w = static_cast<G>(mag(e));
+                                const G Xp = p == 0 ? G(1) : between(e, p - 1);
+                                sum += w * Xp * static_cast<G>(dW);
+                            } else {
+                                const G value = exact ? static_cast<G>(Wj(e, v)) : static_cast<G>(dW);
+                                sum = r < V * U + V ? Kokkos::fmin(sum, value) : Kokkos::fmax(sum, value);
+                            }
+                        }
+                    }
+                    gs(c, a) = sum;
+                }
+                team.team_barrier();
+            }
+            if (t < nc) {
+                const int i = c0 + t;
+                const State Wi = primitive_row(s.prim, i);
+                G M[U][U] = {}, b[V][U], lo[V], hi[V];
+                for (int a = 0; a < NM; ++a) {
+                    int p, q;
+                    pair(a, p, q);
+                    M[p][q] = gs(t, a);
+                }
+                for (int v = 0; v < V; ++v) {
+                    for (int p = 0; p < U; ++p) b[v][p] = gs(t, NM + v * U + p);
+                    lo[v] = gs(t, NM + V * U + v);
+                    hi[v] = gs(t, NM + V * U + V + v);
+                }
+                const double tiny = 1e-6 * ds(t, 0);
+                if (ds(t, 1) < tiny) {
+                    s.neighbour_range(i, Wi, tiny, lo, hi);
                     for (int v = 0; v < V; ++v) {
-                        const double dW = Wj(e, v) - Wi[v];
-                        for (int p = 0; p < U; ++p) b[v][p] += w * X[p] * static_cast<G>(dW);
-                        const G value = exact ? static_cast<G>(Wj(e, v)) : static_cast<G>(dW);
-                        lo[v] = Kokkos::fmin(lo[v], value);
-                        hi[v] = Kokkos::fmax(hi[v], value);
+                        gs(t, NM + V * U + v) = lo[v];
+                        gs(t, NM + V * U + V + v) = hi[v];
                     }
                 }
-                if (!one_round) team.team_barrier();
-            }
-            const double tiny = 1e-6 * surface;
-            const bool any_tiny = smallest_face < tiny;
-            if (mine) {
-                if (any_tiny) s.neighbour_range(i, Wi, tiny, lo, hi);
+                Gradient<D, G> grad;
                 Sweep<Moving, true>::solve(M, b, grad);
-                if constexpr (Moving) s.point_velocity(i, Wi, max_angle);
+                if constexpr (Moving) s.point_velocity(i, Wi, ds(t, 2));
+                for (int v = 0; v < V; ++v)
+                    for (int a = 0; a < D; ++a) grads(t, v * D + a) = grad[v][a];
             }
+            team.team_barrier();
             if (s.limiter != Limiter::none) {
                 for (int base = e0; base < e1; base += T) {
                     if (!one_round) {
                         if (base + t < e1) gather(base + t, false);
                         team.team_barrier();
                     }
-                    for (int e = Kokkos::max(k0, base) - base; e < Kokkos::min(k1, base + T) - base; ++e) {
-                        if (any_tiny && mag(e) < tiny) continue;
-                        const hydro::Vec<D, G> rg = make_vec<D, G>([&](int p) { return offset(e, p); });
-                        s.limit(Wi, rg, lo, hi, grad);
+                    for (int task = t; task < nc * V; task += T) {
+                        const int c = task / V, v = task % V;
+                        const int from = Kokkos::max(start(c), base) - base, to = Kokkos::min(start(c + 1), base + T) - base;
+                        const double tiny = 1e-6 * ds(c, 0), Wi = s.prim(c0 + c, v);
+                        const bool any_tiny = ds(c, 1) < tiny;
+                        const G lo = gs(c, NM + V * U + v), hi = gs(c, NM + V * U + V + v);
+                        hydro::Vec<D, G> g = make_vec<D, G>([&](int a) { return grads(c, v * D + a); });
+                        for (int e = from; e < to; ++e) {
+                            if (any_tiny && mag(e) < tiny) continue;
+                            Sweep<Moving, true>::limit_one(Wi, make_vec<D, G>([&](int a) { return offset(e, a); }), lo, hi, g);
+                        }
+                        for (int a = 0; a < D; ++a) grads(c, v * D + a) = g[a];
                     }
-                    if (!one_round) team.team_barrier();
+                    team.team_barrier();
                 }
             }
-            if (mine) s.store(i, grad);
+            if (t < nc) {
+                Gradient<D, G> grad;
+                for (int v = 0; v < V; ++v) grad[v] = make_vec<D, G>([&](int a) { return grads(t, v * D + a); });
+                s.store(c0 + t, grad);
+            }
         }
     };
 
@@ -693,10 +765,10 @@ public:
         const Kokkos::RangePolicy<ExecSpace> cells(exec_, 0, n_);
         const Sweep<Moving, Order == 1> per_cell{prims_, w_, gradients_, exponents_, geometry_, gas_, limiter_};
         if constexpr (Order == 1) {
-            if (fused_) {
+            if (team_sweep_) {
                 const int T = team_threads(), C = team_cells(T);
                 Kokkos::TeamPolicy<ExecSpace> policy(exec_, (n_ + C - 1) / C, T);
-                policy.set_scratch_size(0, Kokkos::PerTeam(TeamSweep<Moving>::shmem(T)));
+                policy.set_scratch_size(0, Kokkos::PerTeam(TeamSweep<Moving>::shmem(T, C)));
                 Kokkos::parallel_for("hydro::sweep", policy, TeamSweep<Moving>{per_cell, T, C, n_});
             } else {
                 Kokkos::parallel_for("hydro::sweep", cells, per_cell);
@@ -1112,7 +1184,8 @@ public:
     }
 
 private:
-    bool fused_ = std::getenv("LUNA_STORED") == nullptr;
+    bool fused_ = std::getenv("LUNA_FUSED") != nullptr;
+    bool team_sweep_ = std::getenv("LUNA_OLDSWEEP") == nullptr;
     int prim_slot_ = 0;  // fused moving step: which of held_'s two primitive slots holds prims_
     ExecSpace exec_;
     Mesh* mesh_;

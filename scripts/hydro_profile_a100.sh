@@ -32,7 +32,7 @@ nsys)
 ncu)
     M=gpu__time_duration.sum,dram__bytes_read.sum,dram__bytes_write.sum,launch__registers_per_thread,launch__block_size,launch__grid_size
     M+=,sm__warps_active.avg.pct_of_peak_sustained_active,launch__occupancy_limit_registers,dram__throughput.avg.pct_of_peak_sustained_elapsed
-    M+=,lts__t_bytes.sum,l1tex__t_sector_hit_rate.pct,smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct
+    M+=,lts__t_bytes.sum,l1tex__t_sector_hit_rate.pct,smsp__warp_issue_stalled_long_scoreboard_per_warp_active.pct,smsp__warp_issue_stalled_barrier_per_warp_active.pct,launch__shared_mem_per_block_dynamic,launch__occupancy_limit_shared_mem
     dcgmi profile --pause
     timeout 700 "$NCU" --target-processes all --clock-control none --kernel-name-base demangled --kernel-name "regex:FiniteVolume" \
         --launch-skip "${SKIP:-60}" --launch-count "${COUNT:-24}" --metrics "$M" --csv --page raw "${run[@]}" >"$OUT/ncu_${problem}-$job.csv" 2>"$OUT/ncu_${problem}-$job.err"
