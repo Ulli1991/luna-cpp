@@ -116,6 +116,27 @@ The README's 0.47 to 0.76 FP64 at 128³ were the XLA kernel (`hydro_a100.sh` pas
 
 Every option keeps Sedov, the vortex and the 1e-3 sound wave to the digits printed, so on those GPU time to the same error is GPU time: `single` is 10 % (moving) and 15 % (static) ahead of `grad32`. But a float Riemann solve or float stored fluxes lose a 1e-6 wave: with `single` and `low` the error exceeds the wave itself, `mixed` doubles it moving and is 6.5 times worse static. `grad16` matches double on every test, is 2 to 4 % faster than `grad32` and saves 28 B/cell; it does not make a larger run fit: 384³ (56.6M cells) needs 707 B/cell on 40 GB, three times less than any option, so 256³ stays the largest power-of-two size. 2D has no presets; KH 2D runs double.
 
+### Face rows (2026-11-15, branch `face-rows`)
+
+Which face fields each kernel reads (3D, owner bit on): `hydro::sweep`, per cell over its list (each face twice): the list entry, the other cell (`neighbour` or `owner`), `area` (for |A|), and in the limiter `owner` and `face_centroid`; `hydro::face_step`, per face: `owner`, `neighbour`; `hydro::fluxes`, per face, twice in a moving step: `owner`, `neighbour`, `area`, `face_centroid`; `hydro::update`, per cell: the list entry and the stored fluxes, no face geometry. The mesh stores these as four arrays: 4 + 4 + 24 + 24 = 56 B a face.
+
+Variants (`-DLUNA_FACE_ROWS=k`; rows built from the mesh's by a `hydro::repack` kernel once per mesh, counted in `cells`): k0 the mesh's arrays (main); k1 float centroids relative to the owner, the rest as k0 (44 B a face); k2 one row of double area, float centroid, owner and neighbour (48 B a face). Areas stay double in every variant, so cell closure is that of the mesh, bit for bit. Sedov 128³ jittered, 40 steps, two rounds, one A100 40 GB at 1410 MHz (job 32372277); M cells/s of the whole step (hydro alone in brackets):
+
+| | k0 | k1 | k2 |
+|---|---|---|---|
+| moving, `grad32` | 78.1 (122.1) | 78.0 (125.3) | 63.9 (107.4) |
+| moving, double | 71.8 (107.7) | 71.7 (109.9) | 59.3 (94.9) |
+| static, `grad32` | 196.8 | 205.0 | 165.1 |
+| static, double | 170.5 | 177.9 | 150.8 |
+| `repack` per mesh, ms | | 0.43 | 3.6 |
+| memory, moving `grad32`, B/cell | 2236 | 2337 | 2641 |
+
+DRAM per moving step from ncu (one step, first launch of each kernel, B per face; `grad32` / double): hydro kernels k0 809 / 848, k1 779 / 808, k2 1008 / 1011; `repack` k1 37, k2 171. k1 saves 16 B a face in the sweep and 14 to 15 in each flux pass. k2 reads more everywhere: `face_step` 29 → 73 (8 bytes of a 48-byte row cost a sector), the sweep 126 → 185.
+
+Accuracy against k0: Sedov to t_end (moving, `grad32`), field L1 of rho/rho0, v_r/vmax, P/Pmax 0.06479, 0.02099, 0.01702 for all three; the 3D sound wave (64 x 16 x 16, amplitudes 1e-3 and 1e-6) L1(rho)/amplitude equal to 5 digits, moving and static, double and `grad32` (job 32373383); the 3D vortex 64 errors equal to 4 digits. The moving vortex's final state differs from k0's by a mean of 2e-7 to 6e-4 relative per field, as much as `grad32` differs from double: the moving mesh amplifies the centroid's float rounding (1e-8 of a face's size) as it does the gradients'. The 1D ladder does not read face rows (`finite_volume_1d.hpp`).
+
+Decision for the owner: k1 is 2.6 % faster in the moving hydro and 4 % in the static one, equal over the moving step while `repack` costs 0.43 ms; written by the mesh's `faces` kernel instead, it would cost 12 B a face of writes there (+95 B/cell) and save about 30 B a face here. k2 is dropped.
+
 ### 2D
 
 | Figure | Setup | Jobs |

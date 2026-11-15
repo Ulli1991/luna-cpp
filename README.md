@@ -57,6 +57,7 @@ Elsewhere, point `CMAKE_PREFIX_PATH` at a Kokkos installation with the backend y
 - CUDA: `nvcc_wrapper` with `-extended-lambda -arch=sm_80`. Kokkos forces `CMAKE_CXX_EXTENSIONS=OFF` for this install and warns unless it is given. Do not set it for the OpenMP build: there the code compiles with `-std=gnu++20`, and `-std=c++20` changes gcc's FP contraction, so the bits.
 - OpenMP: `-fopenmp` from Kokkos. The project sets no `-march`; use `-DCMAKE_CXX_FLAGS=-march=icelake-server` on Raven's CPUs.
 - `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON` (always on in `CMakeLists.txt`) writes the database clang-tidy needs: `bash scripts/lint_cpp.sh build-omp` (Raven: `module load clang/20`).
+- `-DCMAKE_CXX_FLAGS=-DLUNA_FACE_ROWS=1` (or `2`): a study build with the hydro reading float face centroids (or one 48-byte row a face) repacked from the mesh's rows; the default `0` reads the mesh's arrays (docs/measurements.md, Face rows).
 - `-DVORONOI_SANITIZERS=ON` adds address and undefined-behaviour sanitizers to a host build.
 
 

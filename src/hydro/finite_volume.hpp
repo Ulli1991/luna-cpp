@@ -340,6 +340,7 @@ public:
         const Geometry geo = geometry_;
         Kokkos::parallel_for(
             "hydro::repack", Kokkos::RangePolicy<ExecSpace>(exec_, 0, faces_), KOKKOS_LAMBDA(int f) {
+                (void)c32, (void)packed, (void)geo;  // captured outside the constexpr branches (nvcc)
                 if constexpr (face_rows_kind == 1) {
                     for (int a = 0; a < D; ++a) c32(f, a) = static_cast<float>(geo.face_centroid(f, a));
                 } else {
