@@ -116,6 +116,25 @@ The README's 0.47 to 0.76 FP64 at 128³ were the XLA kernel (`hydro_a100.sh` pas
 
 Every option keeps Sedov, the vortex and the 1e-3 sound wave to the digits printed, so on those GPU time to the same error is GPU time: `single` is 10 % (moving) and 15 % (static) ahead of `grad32`. But a float Riemann solve or float stored fluxes lose a 1e-6 wave: with `single` and `low` the error exceeds the wave itself, `mixed` doubles it moving and is 6.5 times worse static. `grad16` matches double on every test, is 2 to 4 % faster than `grad32` and saves 28 B/cell; it does not make a larger run fit: 384³ (56.6M cells) needs 707 B/cell on 40 GB, three times less than any option, so 256³ stays the largest power-of-two size. 2D has no presets; KH 2D runs double.
 
+### Hydro bytes levers (2026-11-15)
+
+Can the moving hydro move fewer bytes: fluxes summed where they are computed, and a sweep that does not wait on one thread's list? Moving and static Sedov 128³ jittered, `grad32`, HLLC, 40 steps, one A100 at 1410 MHz (gpu1), main e350dd7 against branch `hydro-bytes` in the same job. Script `scripts/hydro_bytes_a100.sh` (modes speed and bits). Each variant is a commit on the branch, its knob an environment variable. None was kept; the tree is main's again.
+
+| lever (commit) | moving 128³: sweep, fluxes + update, hydro ms | static 128³ | bits | job |
+|---|---|---|---|---|
+| main | 6.35, 6.49 + 4.34, 17.2 (0.122 G, 8.2 ns per cell) | 5.70, 2.72 + 1.93, 10.6 (0.197 G) | — | 32362231 |
+| fluxes summed where computed: a team of 128 threads takes 7 whole cells and computes their list entries into shared slots, each face twice; each cell adds its slots in list order; pass 2 writes the next primitive rows into a second slot (eab3d82, 8083c66) | fluxes and update 22.7 to 23.6 (+12.4) | 8.4 (+3.8) | equal to main on every path | 32362231, 32362839 |
+| team sweep: the same teams gather the entries, one thread per cell sums the fit and limits in list order (eab3d82) | sweep 12.7 (+6.4) | 12.4 (+6.7) | equal | 32362231, 32362838 |
+| team size 64, 256 instead of 128 | sweep 14.8, 17.4; fluxes 25.4, 27.5 | | | 32362839 |
+| team sweep with one thread per sum of the fit, M, b and the bounds each a thread's loop in list order (fe3ef43) | sweep 21.5 | 20.0 | differ (the sums contract differently) | 32365636, 32365637 |
+| the other cell of each list entry in an array, so the sweep loads a neighbour's rows one load after its list (cda275c) | sweep 6.17 (-3 %), but its build after each mesh update 1.6 ms, +65 B/cell | sweep 5.60 (-2 %), +65 B/cell | equal | 32366081, 32366082 |
+
+Bits, the cases of `hydro_levers_a100.sh` plus `grad16` and `low` moving: the hashes of Q, x and volume after 50 steps at 128³ (static, moving, order 0, per-cell moving, HLL moving, double, `grad16`, `low`), the 3D vortex 64 files static and moving and the KH 2D 128 totals equal main's for the first two levers and the neighbour array.
+
+**Why the fused kernels lose** (ncu job 32365164, one moving step of eab3d82 + 8083c66). They do cut the bytes: the fused passes read and write 1100 and 1215 B/cell against 2528 and 2408 for main's flux and update kernels, the team sweep 830 against 995. But they run at 9 to 15 % of DRAM peak: 105 to 136 registers, so 3 or 4 teams of 128 threads per SM (19 to 25 % of warps active), 24 to 27 % of the warps' time stalled at the team barriers, 33 to 44 % on loads. The fused fluxes evaluate 33.4M faces a pass instead of 16.7M; at about 3.3 ms per 16.7M evaluations (main's face kernel: 3.0 ms) the arithmetic alone costs more than the update it replaces (2.1 ms). The team sweep's sums run on 7 of 128 threads while the rest wait. With one thread per sum the warps diverge between sum kinds and wait at more barriers.
+
+**What the owner's target needs.** At 80 % of 1555 GB/s, 1 ns per cell is 1244 B/cell. A hydro of 1.5 to 2 ns per cell (both flux passes) is 1870 to 2490 B/cell; a whole moving step of 3.3 to 5 ns (0.2 to 0.3 G cell updates/s) is 4100 to 6200 B/cell for the mesh and hydro together. The hydro now moves 6415 B/cell at 50 % of peak (8.2 ns). The data flow measured above (fused passes 1100 and 1215, team sweep 830, time step 286, keep_centroids 136, drift 65) is about 3630 B/cell, 2.9 ns at 80 % of peak; face rows computed in the kernels (R14, at most -1150 B/cell of reads) would bring it to about 2480 B/cell, 2.0 ns. So the target needs both levers and R14, and also kernels that reach 80 % of peak with each face's flux computed once. The fluxes cannot be summed without storing them except by computing each face twice, and that costs more than the stored rows. Main's face kernel is itself at 53 to 62 % of peak, and its evaluations take 3.0 ms a pass, already 1.5 ns per cell for the two passes.
+
 ### 2D
 
 | Figure | Setup | Jobs |
