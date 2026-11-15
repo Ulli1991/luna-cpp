@@ -92,6 +92,21 @@ public:
             old_centroid_ = Points(Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("hydro_old_centroid")), n_);
         }
         refresh();
+        list_others();
+    }
+
+    // The other cell of every list entry, so the sweep loads a neighbour's rows one load after its list. Used by: constructor, move().
+    void list_others() {
+        if (!std::getenv("LUNA_OTHERS")) return;
+        const Geometry geo = geometry_;
+        const int entries = 2 * faces_;
+        if (static_cast<int>(others_.size()) < entries)
+            others_ = Kokkos::View<int*, Memory>(Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("hydro_others")), entries + entries / 32);
+        const auto others = others_;
+        Kokkos::parallel_for(
+            "hydro::others", Kokkos::RangePolicy<ExecSpace>(exec_, 0, n_), KOKKOS_LAMBDA(int i) {
+                for (int k = geo.start(i); k < geo.start(i + 1); ++k) others(k) = geo.other_at(k, geo.face_at(k), i);
+            });
     }
 
     // The mesh layout the hydro reads fastest: the owner bit, and on a static mesh faces numbered by owner (on a moving mesh
@@ -353,6 +368,7 @@ public:
         Geometry geo;
         Gas gas;
         Limiter limiter;
+        Kokkos::View<const int*, Memory> others;  // the other cell of each list entry, or empty
 
         KOKKOS_INLINE_FUNCTION void operator()(int i) const {
             constexpr bool exact = std::is_same_v<G, double>;
@@ -372,7 +388,7 @@ public:
             G b[V][U] = {};
             const Vec centroid = geo.row(geo.centroid, i);
             for (int k = geo.start(i); k < geo.start(i + 1); ++k) {
-                const int f = geo.face_at(k), j = geo.other_at(k, f, i);
+                const int f = geo.face_at(k), j = others.size() ? others(k) : geo.other_at(k, f, i);
                 const State Wj = primitive_row(prim, j);
                 const Vec d = geo.separation(i, j);
                 const Vec a = geo.area_of(f);
@@ -763,7 +779,7 @@ public:
     template <bool Moving, int Order>
     double sweep(double courant) {
         const Kokkos::RangePolicy<ExecSpace> cells(exec_, 0, n_);
-        const Sweep<Moving, Order == 1> per_cell{prims_, w_, gradients_, exponents_, geometry_, gas_, limiter_};
+        const Sweep<Moving, Order == 1> per_cell{prims_, w_, gradients_, exponents_, geometry_, gas_, limiter_, others_};
         if constexpr (Order == 1) {
             if (team_sweep_) {
                 const int T = team_threads(), C = team_cells(T);
@@ -822,6 +838,8 @@ public:
         mesh_->update_cells();
         phase_end(timings, &Timings::cells);
         refresh();
+        list_others();
+        phase_end(timings, &Timings::cells);
     }
 
     // The mesh renumbered its cells (voronoi::Layout): every per-cell array that outlives the update follows. Used by: move().
@@ -1186,7 +1204,8 @@ public:
 private:
     bool fused_ = std::getenv("LUNA_FUSED") != nullptr;
     bool team_sweep_ = std::getenv("LUNA_OLDSWEEP") == nullptr;
-    int prim_slot_ = 0;  // fused moving step: which of held_'s two primitive slots holds prims_
+    int prim_slot_ = 0;
+    Kokkos::View<int*, Memory> others_;  // fused moving step: which of held_'s two primitive slots holds prims_
     ExecSpace exec_;
     Mesh* mesh_;
     Gas gas_;
