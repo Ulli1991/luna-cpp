@@ -318,7 +318,7 @@ public:
         faces_ = mesh.faces();
         geometry_ = {mesh.owner(),     mesh.neighbour(), mesh.cell_face_start(), mesh.cell_face(),
                      mesh.area(),      mesh.face_centroid(), mesh.centroid(),    mesh.face_rows(),
-                     mesh.volume(),    mesh.positions(),  mesh.sides()};
+                     mesh.volume(),    mesh.positions(),  mesh.sides(),          false, {}, {}};
         if constexpr (D == 3) geometry_.bit = mesh.layout().owner_bit;
         if constexpr (face_rows_kind != 0 && !Mesh::float_rows) repack();
     }
