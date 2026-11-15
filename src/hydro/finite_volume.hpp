@@ -88,7 +88,7 @@ public:
             copy_positions();
         }
         if (both_meshes_) {
-            held_ = Kokkos::View<char*, Memory>(Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("hydro_cell_rows")), cell_row_bytes());
+            held_ = Kokkos::View<char*, Memory>(Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("hydro_cell_rows")), cell_row_bytes() + (fused_ ? prim_bytes() : 0));
             old_centroid_ = Points(Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("hydro_old_centroid")), n_);
         }
         refresh();
@@ -312,11 +312,11 @@ public:
     // Used by: time_step(), step(), step_moving(); must precede primitives().
     void borrow_scratch() {
         const std::size_t flux_bytes =
-            update_ == Update::per_face ? sizeof(FluxStore) * V * static_cast<std::size_t>(faces_) : 0;
+            update_ == Update::per_face && !fused_ ? sizeof(FluxStore) * V * static_cast<std::size_t>(faces_) : 0;
         const bool held = both_meshes_;
         char* base = held ? held_.data() : mesh_->scratch(cell_row_bytes() + flux_bytes).data();
         char* fluxes = held ? mesh_->scratch(flux_bytes).data() : base + cell_row_bytes();
-        prims_ = Prims(reinterpret_cast<double*>(base), n_);
+        prims_ = Prims(reinterpret_cast<double*>(held && prim_slot_ ? base + cell_row_bytes() : base), n_);
         base += prim_bytes();
         if (order_ == 1) gradients_ = Gradients(reinterpret_cast<GStore*>(base), n_);
         if (exponent_bytes() > 0) exponents_ = Exponents(reinterpret_cast<std::uint32_t*>(base + gradient_bytes()), n_);
@@ -1040,6 +1040,10 @@ public:
         const Geometry geo = geometry_;
         const auto q = q_;
         const auto next = Order == 0 ? next_ : q_;  // order 0 reads Q in the fluxes
+        // A moving step's second pass writes the next step's primitive rows into held_'s other slot (pass 2 still reads these).
+        const bool next_prims = pass == 1 && both_meshes_;
+        const Prims prim(reinterpret_cast<double*>(next_prims ? held_.data() + (prim_slot_ ? 0 : cell_row_bytes()) : nullptr), n_);
+        const Gas gas = gas_;
         Kokkos::parallel_reduce(
             "hydro::fluxes_and_update", policy,
             KOKKOS_LAMBDA(const Team& team, long long& count) {
@@ -1067,12 +1071,24 @@ public:
                         for (int v = 0; v < V; ++v) sum[v] += slot(e - base, v);
                     team.team_barrier();
                 }
-                if (mine)
-                    for (int v = 0; v < V; ++v) next(i, v) = q(i, v) - dt * sum[v];
+                if (!mine) return;
+                State W;
+                for (int v = 0; v < V; ++v) next(i, v) = W[v] = q(i, v) - dt * sum[v];
+                if (next_prims) {
+                    const double inv = 1.0 / geo.volume(i);
+                    W = primitive(make_state<D>([&](int v) { return W[v] * inv; }), gas);
+                    for (int v = 0; v < V; ++v) prim(i, v) = W[v];
+                    prim(i, V) = sound_speed(W, gas);
+                    prim(i, V + 1) = radius(geo.volume(i));
+                }
             },
             fallbacks_[pass]);
         if constexpr (Order == 0) std::swap(q_, next_);
-        prims_ready_ = false;
+        if (next_prims) {
+            prim_slot_ ^= 1;
+            prims_ = prim;
+        }
+        prims_ready_ = next_prims;
         phase_end(timings, &Timings::fluxes);
     }
     // The cell in [c0, c1) whose list holds entry k. Used by: fused() without the owner bit.
@@ -1097,6 +1113,7 @@ public:
 
 private:
     bool fused_ = std::getenv("LUNA_STORED") == nullptr;
+    int prim_slot_ = 0;  // fused moving step: which of held_'s two primitive slots holds prims_
     ExecSpace exec_;
     Mesh* mesh_;
     Gas gas_;
