@@ -16,6 +16,13 @@
 // The state is the extensive Q per cell; the mesh (static or moving) is the only thing taken from voronoi-cpp. Design: docs/design.md.
 namespace hydro {
 
+// Face rows the hydro reads (face-rows study, built with -DLUNA_FACE_ROWS=k): 0 the mesh's arrays (owner, neighbour, area,
+// centroid: 56 B a face), 1 float centroids (44 B), 2 one row of double area, float centroid, owner, neighbour (48 B).
+#ifndef LUNA_FACE_ROWS
+#define LUNA_FACE_ROWS 0
+#endif
+constexpr int face_rows_kind = LUNA_FACE_ROWS;
+
 enum class Update { per_cell, per_face };
 
 // Used by: Sweep (limiter). Where the gradient limiter keeps the extrapolated values within the neighbours' range: face centroids, or nowhere.
@@ -211,6 +218,11 @@ public:
         typename Mesh::Positions positions;
         exact_predicates::BoxN<D> box;
         bool bit = false;  // list entries carry the owner bit (voronoi::Layout::owner_bit)
+        // LUNA_FACE_ROWS 1: centroids as float; 2: per face D doubles of area, then D floats of centroid, owner, neighbour.
+        static constexpr int packed_width = D + (D + 3) / 2;
+        Kokkos::View<const float* [D], Kokkos::LayoutRight, Memory> centroid32;
+        Kokkos::View<const double* [packed_width], Kokkos::LayoutRight, Memory> packed;
+        KOKKOS_INLINE_FUNCTION const float* tail(int f) const { return reinterpret_cast<const float*>(&packed(f, D)); }
 
         template <class Rows>
         KOKKOS_INLINE_FUNCTION Vec row(const Rows& v, int i) const {
@@ -229,24 +241,34 @@ public:
         KOKKOS_INLINE_FUNCTION int owner_of(int f) const {
             if constexpr (float_rows)
                 return Kokkos::bit_cast<int>(rows(f, 6));
+            else if constexpr (face_rows_kind == 2)
+                return Kokkos::bit_cast<int>(tail(f)[D]);
             else
                 return owner(f);
         }
         KOKKOS_INLINE_FUNCTION int neighbour_of(int f) const {
             if constexpr (float_rows)
                 return Kokkos::bit_cast<int>(rows(f, 7));
+            else if constexpr (face_rows_kind == 2)
+                return Kokkos::bit_cast<int>(tail(f)[D + 1]);
             else
                 return neighbour(f);
         }
         KOKKOS_INLINE_FUNCTION Vec area_of(int f) const {
             if constexpr (float_rows)
                 return make_vec<D>([&](int a) { return static_cast<double>(rows(f, a)); });
+            else if constexpr (face_rows_kind == 2)
+                return row(packed, f);
             else
                 return row(area, f);
         }
         KOKKOS_INLINE_FUNCTION Vec face_centroid_of(int f) const {
             if constexpr (float_rows)
                 return make_vec<D>([&](int a) { return static_cast<double>(rows(f, 3 + a)); });
+            else if constexpr (face_rows_kind == 1)
+                return make_vec<D>([&](int a) { return static_cast<double>(centroid32(f, a)); });
+            else if constexpr (face_rows_kind == 2)
+                return make_vec<D>([&](int a) { return static_cast<double>(tail(f)[a]); });
             else
                 return row(face_centroid, f);
         }
@@ -298,6 +320,37 @@ public:
                      mesh.area(),      mesh.face_centroid(), mesh.centroid(),    mesh.face_rows(),
                      mesh.volume(),    mesh.positions(),  mesh.sides()};
         if constexpr (D == 3) geometry_.bit = mesh.layout().owner_bit;
+        if constexpr (face_rows_kind != 0 && !Mesh::float_rows) repack();
+    }
+
+    // LUNA_FACE_ROWS 1, 2: the face rows from the mesh's, once per mesh (costs a read of 56 B and a write a face).
+    // Used by: refresh().
+    void repack() {
+        if (repacked_ == mesh_stats_.updates + 1) {
+            geometry_.centroid32 = centroid32_, geometry_.packed = packed_;
+            return;
+        }
+        repacked_ = mesh_stats_.updates + 1;
+        if (static_cast<int>(centroid32_.extent(0)) < faces_ && face_rows_kind == 1)
+            centroid32_ = decltype(centroid32_)(Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("hydro_centroid32")), faces_ + faces_ / 16);
+        if (static_cast<int>(packed_.extent(0)) < faces_ && face_rows_kind == 2)
+            packed_ = decltype(packed_)(Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("hydro_face_rows")), faces_ + faces_ / 16);
+        const auto c32 = centroid32_;
+        const auto packed = packed_;
+        const Geometry geo = geometry_;
+        Kokkos::parallel_for(
+            "hydro::repack", Kokkos::RangePolicy<ExecSpace>(exec_, 0, faces_), KOKKOS_LAMBDA(int f) {
+                if constexpr (face_rows_kind == 1) {
+                    for (int a = 0; a < D; ++a) c32(f, a) = static_cast<float>(geo.face_centroid(f, a));
+                } else {
+                    for (int a = 0; a < D; ++a) packed(f, a) = geo.area(f, a);
+                    float* tail = reinterpret_cast<float*>(&packed(f, D));
+                    for (int a = 0; a < D; ++a) tail[a] = static_cast<float>(geo.face_centroid(f, a));
+                    tail[D] = Kokkos::bit_cast<float>(geo.owner(f));
+                    tail[D + 1] = Kokkos::bit_cast<float>(geo.neighbour(f));
+                }
+            });
+        geometry_.centroid32 = c32, geometry_.packed = packed;
     }
 
     // Sizes of the per-cell rows, each part on a 32-byte boundary. Used by: borrow_scratch(), the constructor.
@@ -628,8 +681,8 @@ public:
         mesh_stats_.device_flips += report.flips;
         phase_end(timings, &Timings::mesh);
         mesh_->update_cells();
-        phase_end(timings, &Timings::cells);
         refresh();
+        phase_end(timings, &Timings::cells);
     }
 
     // The mesh renumbered its cells (voronoi::Layout): every per-cell array that outlives the update follows. Used by: move().
@@ -929,6 +982,10 @@ private:
     FaceFluxes flux_;
     Geometry geometry_;
     MeshStats mesh_stats_;
+    // LUNA_FACE_ROWS: the repacked rows and the mesh they belong to (mesh_stats_.updates + 1, 0: none).
+    Kokkos::View<float* [D], Kokkos::LayoutRight, Memory> centroid32_;
+    Kokkos::View<double* [Geometry::packed_width], Kokkos::LayoutRight, Memory> packed_;
+    long long repacked_ = 0;
 };
 
 }  // namespace hydro
