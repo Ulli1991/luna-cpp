@@ -52,6 +52,8 @@ endfunction()
 hydro_program(luna_hydro_1d hydro_1d src/bench/hydro_1d.cpp)
 hydro_program(luna_hydro_wave3d hydro_wave3d src/bench/hydro_wave3d.cpp)
 hydro_program(luna_hydro_kh2d hydro_kh2d src/bench/hydro_kh2d.cpp)
+# A timing toy of research_notes/moving_structure_2026-11-18.md (two streams), not a solver path.
+hydro_program(luna_moving_overlap_toy moving_overlap_toy src/bench/moving_overlap_toy.cpp)
 # device_memory.hpp is the library's.
 target_include_directories(luna_hydro_kh2d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/extern/voronoi-cpp/src/bench)
 # Snapshots need HDF5.

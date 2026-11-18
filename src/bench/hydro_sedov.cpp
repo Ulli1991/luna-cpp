@@ -374,6 +374,15 @@ void run(const Options& o, Points points) {
               << " update=" << median(update_ms) << " drift=" << median(drift_ms) << " mesh=" << median(mesh_ms)
               << " cells=" << median(cells_ms) << " hydro=" << hydro_ms << " step=" << step_ms
               << " cell_updates_per_s=" << n / (step_ms * 1e-3) << "\n";
+    // Whole-run sums (a re-sort or a slow repair falls between medians): mean ms per step and its share by phase.
+    auto sum = [](const std::vector<double>& v) { return std::accumulate(v.begin(), v.end(), 0.0); };
+    const double hydro_sum = sum(prim_ms) + sum(sweep_ms) + sum(flux_ms) + sum(update_ms);
+    const double mesh_sum = sum(drift_ms) + sum(mesh_ms) + sum(cells_ms);
+    std::cout << "phases_ms_mean: primitives=" << sum(prim_ms) / steps << " sweep=" << sum(sweep_ms) / steps
+              << " fluxes=" << sum(flux_ms) / steps << " update=" << sum(update_ms) / steps << " drift=" << sum(drift_ms) / steps
+              << " mesh=" << sum(mesh_ms) / steps << " cells=" << sum(cells_ms) / steps << " hydro=" << hydro_sum / steps
+              << " mesh_all=" << mesh_sum / steps << " step=" << (hydro_sum + mesh_sum) / steps
+              << " G_cell_updates_per_s=" << n * steps / ((hydro_sum + mesh_sum) * 1e-3) / 1e9 << "\n";
     std::cout << "throughput_M_per_s: primitives=" << rate(median(prim_ms)) << " sweep=" << rate(median(sweep_ms))
               << " fluxes=" << rate(median(flux_ms)) << " update=" << rate(median(update_ms)) << " mesh=" << rate(median(mesh_ms))
               << " cells=" << rate(median(cells_ms)) << " hydro=" << rate(hydro_ms) << " step=" << rate(step_ms)
