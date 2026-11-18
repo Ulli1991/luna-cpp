@@ -35,7 +35,7 @@ checked out at voronoi-cpp main `1741a1a` (step-2x, re-sort on by default) and n
 | Mesh update concurrent with the sweep and pass 1 (two streams) | **measured with a toy**: 0.23-0.30 ms saved of 14-19 ms (1-3 % of the step) | 24 B/cell (overlapping the repair only) to about 860 B/cell (the whole update; does not fit at 256³) | none | about 150 lines across both repos, a voronoi-cpp API split, event ordering | **drop**: the kernels fill the GPU on their own |
 | Mixed precision that keeps the 1e-6 sound wave: FP16 gradients, float face centroids, float c and r, integer w | **estimated** 1.5-2 ms of 25.4 (6-8 %); two items measured before (+2-4 %, +1-2 %) | −40 to −130 B/cell | other last bits; the 1e-6 wave decides | one lever per commit, small | worth doing one by one, gated on the 1e-6 wave |
 | Float stored fluxes (`single`) | measured before: `update` 4.3 → 2.0 ms, +10 % moving | −159 B/cell | **loses the 1e-6 sound wave** (L1/amp 1.25 against 3.7e-3) | exists as an option | not as a default |
-| One flux pass per step | measured before: +26 % (63.5 → 80.0 M at 128³); about 5 ms of a step | −21 B/cell | **first order on smooth flow in 3D** (vortex rate 1, KH stalls at 4e-4); removed by the owner 2026-11-09 | the code is at `9480e7d` | revisit only as an accuracy test (below); a second-order single pass with mid-step geometry needs a second mesh update, which costs more than pass 2 |
+| One flux pass per step | measured before: +26 % (63.5 → 80.0 M at 128³); about 5 ms of a step | −21 B/cell | **first order on smooth flow in 3D** (vortex rate 1, KH stalls at 4e-4); removed by the owner 2026-11-09 | — | **rejected for good by the owner (2026-11-18)**: not the correct MUSCL-Hancock on a moving mesh; the two-pass scheme stays as is |
 
 **Can structure reach 0.2 G?** No: not on its own, and not with these four options together. The options that keep
 accuracy add up to about +15-20 % on today's 0.08 G:
@@ -44,16 +44,15 @@ accuracy add up to about +15-20 % on today's 0.08 G:
 - the safe precision levers +6 %;
 - hydro-speed-2's levers +2.5 %.
 
-That gives about **0.095 G**. If a single flux pass proved second order in 3D (untested since #23's quantised face
-velocity), about ×1.25 on top: **about 0.12 G**.
+That gives about **0.095 G**.
 
 0.2 G at 128³ is 10.5 ms a step. That is the profile's speed of light for the step (about 9.7 ms, 2.7× under today):
 every hydro and mesh kernel at its bytes. The step makes eight gathered passes over faces or lists: the sweep, the time
 step's face pass, two flux passes, two updates, the mesh's `faces` and `cell_sums`, plus `screen` over the tetrahedra.
-None of the structural options removes a pass while keeping the order, except a second-order single flux pass.
+None of the structural options above removes a pass. The two-pass scheme stays (the owner, 2026-11-18).
 
 So 0.2 G needs both:
-- **fewer gathered passes per step** (one flux pass, or no flux rows written and read back);
+- **fewer or fused gathered passes within the two-pass scheme** (for example, no flux rows written and read back);
 - **the mesh at its speed of light** (the repair's per-flip kernels, the ring walks, `faces`, `cell_sums`).
 
 The second is kernel and algorithm work in voronoi-cpp, which the profile ranks at 2.6 ns/cell of the step's 12.4.
@@ -66,10 +65,7 @@ The second is kernel and algorithm work in voronoi-cpp, which the profile ranks 
    - a 256³ moving run with re-sort on does not fit (below).
 2. **Make the re-sort cheap and in place** (voronoi-cpp: no 890 MiB key array; luna-cpp `follow_resort` without
    allocations), then take every ≈ 100: +5-8 % on the hydro.
-3. **Test, not build**: one flux pass at 3D with the quantised face velocity of #23. The code is at `9480e7d`; run the
-   vortex ladder 64-256, the sound wave at jitter 0.25, and KH 2D. If it is second order, it is the only structural
-   lever worth 20-25 %. If not (expected: the diagnosis blamed start-of-step geometry under non-rigid motion, not the
-   face velocity), close it for good.
+3. **Fewer or fused gathered passes within the two-pass scheme**: a design note of its own.
 4. **Precision, one lever per commit**: integer w first (exact, no bits change), then float face centroids, FP16
    gradients, then float c and r. Each is gated on the 3D sound wave at amplitude 1e-6 and on GPU time to target
    error.
@@ -295,10 +291,8 @@ The diagnosed cause is geometry at the start of the step under non-rigid mesh mo
 - one pass in 3D with #23's quantised face velocity. In 1D, #23 found that with the quantised face velocity "one pass
   and two passes both converge", but 2D and 3D one pass was removed before 44467a3 landed.
 
-**Worth revisiting?** Only as a test of a day: build `9480e7d`'s one-pass flux onto main's quantised face velocity and
-run the vortex 64-256, the sound wave at jitter 0.25, and KH 2D 512-2048. If the vortex rate reaches about 2, one pass
-is worth +20-25 % on the whole step, the largest structural lever found, at −21 B/cell. If it stays near 1, as the 3D
-diagnosis predicts, close it.
+**Decision (the owner, 2026-11-18): rejected for good.** A single flux pass is not the correct MUSCL-Hancock on a
+moving mesh; the two-pass scheme stays as is, and one pass is not to be proposed again.
 
 The earlier "reuse the half step between passes" variant (profile_2026-11-06) made the step 1.5-2.6 % slower and is
 refuted.
@@ -309,4 +303,5 @@ refuted.
 |---|---|---|---|---|
 | Mesh re-sort every 25 or 100 updates (`--every`), Sedov whole runs | hydro −6 % (128³) to −8 % (192³), every kernel; each re-sort costs 11-22 ns/cell; whole run −2.5 % to +3.9 %; 256³ out of memory | differ, L1 equal to printed digits | off (luna-cpp's default) | the gathers gain from the order, but a re-sort costs about a step and needs 890 MiB more than a 256³ run has |
 | Mesh update on a second stream beside the sweep and pass 1 (toy) | 0.23-0.30 ms saved of 14-19 ms | — | dropped | each large kernel fills every SM's register file; only tails and the repair's small launches overlap |
-| Pin voronoi-cpp `1741a1a` with re-sort off | mesh −9 to −10 %, whole step +3.3 to +3.5 % at 128³ to 256³; +64 B/cell | differ, L1 equal to printed digits; KH 2D equal | recommended | step-2x levers 2, 4, 5 and the lists up to n/2 |
+| Pin voronoi-cpp `1741a1a` with re-sort off | mesh −9 to −10 %, whole step +3.3 to +3.5 % at 128³ to 256³; +64 B/cell | differ, L1 equal to printed digits; KH 2D equal | approved by the owner | step-2x levers 2, 4, 5 and the lists up to n/2 |
+| One flux pass per step (history only: removed a46f384) | +26 % (63.5 → 80.0 M at 128³) | — | rejected for good (the owner, 2026-11-18) | not the correct MUSCL-Hancock on a moving mesh; first order in 3D (vortex rate 1, KH stalls at 4e-4) |
