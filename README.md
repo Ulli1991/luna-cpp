@@ -65,11 +65,11 @@ Elsewhere, point `CMAKE_PREFIX_PATH` at a Kokkos installation with the backend y
 ```text
 hydro_sedov <side> <jittered|uniform> [--moving] [--order=0|1] [--riemann=hllc|hll] [--limiter=face|none]
             [--precision=default|double|grad32|grad16|single|mixed|low] [--bulk=km/s]
-            [--out=dir] [--snapshots=10] [--steps=max] [--memory] [--update=face|cell] [--phases] [--keep-mesh]
+            [--out=dir] [--snapshots=10] [--steps=max] [--memory] [--update=face|cell|fused] [--phases] [--keep-mesh]
             [--curve=hilbert|morton|moore|gray|row|rcm] [--every=k] [--plain-faces] ...
 hydro_kh2d <N> [--moving] [--out-times=t,...] [--stop-after=<s>] [--resume] ...
 hydro_1d <problem> <N> [--moving] [--limiter=face|none|minmod|vanleer] [--dt=luna|arepo|fixed] [--courant=c] ...
-hydro_wave3d <sound|simple|vortex|tube> <nx> [--moving] [--precision=...]
+hydro_wave3d <sound|simple|vortex|tube> <nx> [--moving] [--precision=...] [--update=fused]
 sbatch -o <logs>/hydro-%j.out scripts/hydro_a100.sh build-cuda <out> <mode>
 ```
 

@@ -31,6 +31,12 @@ That is the step of a static mesh, and of order 0. On a moving mesh at order 1 t
 
 - per_cell: one thread per cell computes the flux of each of its faces (each face twice, once from each side, with the same arguments, so both get the same bits) and updates its state, in place at order 1 (the fluxes read only the primitive and gradient rows). No face array.
 - per_face: one thread per face writes its flux into a face array, then one thread per cell gathers them and updates in place.
+- fused (`--update=fused`, an option): per_face's two kernels as one. The faces are cut into blocks of 1024 consecutive
+  numbers, one team per block (blocks start in ticket order). Each cell belongs to the block of its highest-numbered
+  face. A team computes its block's fluxes (per_face's code), publishes a flag, waits for the flags of the lower blocks
+  that hold faces of its cells, and updates its cells in list order. It reads the rows back while they are in L2.
+  Every face is computed once and every sum runs in per_face's order; the flags (integer atomics) order the work, not
+  the values. research_notes/fused_step_2026-11-19.md.
 
 Per-cell and per-face data are rows (LayoutRight), so a random access reads one or a few 32-byte sectors. The primitives and gradients (one row per cell) and the face fluxes (one row per face) live in the mesh's scratch memory, requested in `time_step()`. Scratch is valid until the mesh's next `update()`, `rebuild()` or `update_cells()`; nothing else may use the mesh's scratch between `time_step()` and `step()`. The moving step reads the primitive and gradient rows after the mesh update, so there they live in an array of their own (`held_`), allocated only then, and the scratch holds the fluxes.
 

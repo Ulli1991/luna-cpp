@@ -5,9 +5,13 @@
 #include "voronoi_mesh.hpp"
 
 #include <Kokkos_Core.hpp>
+#if defined(__CUDACC__)
+#include <cuda/atomic>  // FusedPass flags: acquire and release at device scope
+#endif
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -18,7 +22,9 @@
 // The state is the extensive Q per cell; the mesh (static or moving) is the only thing taken from voronoi-cpp. Design: docs/design.md.
 namespace hydro {
 
-enum class Update { per_cell, per_face };
+// per_face: fluxes stored per face, then an update kernel. fused: the same fluxes and update in one kernel, ordered by
+// face blocks (research_notes/fused_step_2026-11-19.md): same bits as per_face, the rows read back from L2.
+enum class Update { per_cell, per_face, fused };
 
 // Used by: Sweep (limiter). Where the gradient limiter keeps the extrapolated values within the neighbours' range: face centroids, or nowhere.
 // minmod and van_leer: the 1D hydro only, LUNA's limiters 0 and 2.
@@ -342,7 +348,7 @@ public:
     // Used by: time_step(), step(), step_moving(); must precede primitives().
     void borrow_scratch() {
         // After the flux rows: |area| per face, which the sweep reads; kept while the scratch stays where it is.
-        const bool per_face = update_ == Update::per_face;
+        const bool per_face = update_ != Update::per_cell;  // per_face and fused store flux rows
         const std::size_t row_bytes = per_face ? sectors(sizeof(FluxStore) * V * static_cast<std::size_t>(faces_)) : 0;
         const std::size_t flux_bytes = row_bytes + (per_face && cache_magnitudes_ ? sizeof(double) * static_cast<std::size_t>(faces_) : 0);
         const bool held = both_meshes_;
@@ -355,7 +361,7 @@ public:
         base += prim_bytes();
         if (order_ == 1) gradients_ = Gradients(reinterpret_cast<GStore*>(base), n_);
         if (exponent_bytes() > 0) exponents_ = Exponents(reinterpret_cast<std::uint32_t*>(base + gradient_bytes()), n_);
-        if (update_ == Update::per_face) flux_ = FaceFluxes(reinterpret_cast<FluxStore*>(fluxes), faces_);
+        if (per_face) flux_ = FaceFluxes(reinterpret_cast<FluxStore*>(fluxes), faces_);
     }
 
     // Stage 1 of a step: per-cell W, sound speed, radius into prims_. Used by: time_step(), step(); feeds sweep().
@@ -697,6 +703,7 @@ public:
         mesh_->update_cells();
         phase_end(timings, &Timings::cells);
         refresh();
+        buckets_valid_ = false;  // new faces and lists
     }
 
     // The mesh renumbered its cells (voronoi::Layout): every per-cell array that outlives the update follows. Used by: move().
@@ -910,6 +917,10 @@ public:
     void apply(const Flux& flux, double dt, Timings* timings, int pass = 0) {
         if (pass == 0) Kokkos::deep_copy(exec_, Kokkos::subview(fallback_counts_, 1), 0LL);
         fallbacks_read_ = false;
+        if (update_ == Update::fused) {
+            apply_fused(flux, dt, timings, pass);
+            return;
+        }
         const Geometry geo = geometry_;
         const auto q = q_;
         if (update_ == Update::per_cell) {
@@ -980,7 +991,297 @@ public:
         phase_end(timings, &Timings::update);
     }
 
+    // A flux row value written by another team of the same kernel, read through L2 (ld.global.cg on CUDA), so never from
+    // a stale L1 line. Used by: FusedPass.
+    KOKKOS_INLINE_FUNCTION static double load_l2(const FluxStore* p) {
+#if defined(__CUDA_ARCH__)
+        return static_cast<double>(__ldcg(p));
+#else
+        return static_cast<double>(*p);
+#endif
+    }
+
+    // Integer atomics of Update::fused: on CUDA libcu++'s device-scope atomics (native atom.add / atom.min); Kokkos's
+    // desul path took about 8 ms a launch for one 64-bit ticket per team at 128³, and slowed the bucket build too.
+    // Used by: FusedPass, build_buckets().
+    template <class T>
+    KOKKOS_INLINE_FUNCTION static T fetch_add(T* at, T value) {
+#if defined(__CUDA_ARCH__)
+        return cuda::atomic_ref<T, cuda::thread_scope_device>(*at).fetch_add(value, cuda::memory_order_relaxed);
+#else
+        return Kokkos::atomic_fetch_add(at, value);
+#endif
+    }
+    KOKKOS_INLINE_FUNCTION static void fetch_min(int* at, int value) {
+#if defined(__CUDA_ARCH__)
+        cuda::atomic_ref<int, cuda::thread_scope_device>(*at).fetch_min(value, cuda::memory_order_relaxed);
+#else
+        Kokkos::atomic_min(at, value);
+#endif
+    }
+
+    // The flags of FusedPass: publish() by one thread of a team after a barrier, spin_until() before the reads it guards.
+    // On CUDA a device-scope release store and acquire loads (libcu++), with a short sleep between tries; elsewhere
+    // Kokkos atomics and fences. Used by: FusedPass.
+    KOKKOS_INLINE_FUNCTION static void publish(int* flag, int value) {
+#if defined(__CUDA_ARCH__)
+        cuda::atomic_ref<int, cuda::thread_scope_device>(*flag).store(value, cuda::memory_order_release);
+#else
+        Kokkos::memory_fence();
+        Kokkos::atomic_exchange(flag, value);
+#endif
+    }
+    KOKKOS_INLINE_FUNCTION static void spin_until(int* flag, int value) {
+#if defined(__CUDA_ARCH__)
+        const cuda::atomic_ref<int, cuda::thread_scope_device> ref(*flag);
+        while (ref.load(cuda::memory_order_acquire) != value) __nanosleep(32);
+#else
+        while (Kokkos::atomic_load(flag) != value) {
+        }
+        Kokkos::memory_fence();
+#endif
+    }
+
+
+    // Update::fused: a flux pass and its update in one kernel, one team per face block (research_notes/fused_step_2026-11-19.md).
+    //  1. The team takes block b from a ticket counter, so blocks start in increasing order.
+    //  2. Flux phase: faces [b 2^shift, (b + 1) 2^shift), one thread a face, rows stored as in apply() (the same code).
+    //  3. It publishes flags(b) = epoch, then waits for the lower blocks that hold faces of its bucket's cells.
+    //  4. Update phase: the cells whose highest-numbered face is in block b, each in list order as apply()'s update.
+    // A team waits only for lower tickets, which have started, so it cannot deadlock; values do not depend on the order
+    // in which teams run. Used by: apply_fused().
+    template <class Flux>
+    struct FusedPass {
+        using Member = typename Kokkos::TeamPolicy<ExecSpace>::member_type;
+        Flux flux;
+        Geometry geo;
+        Cells q;
+        Prims prim;
+        FaceFluxes F;
+        Kokkos::View<double*, Memory, Unmanaged> mag;  // |area| per face for the next sweep (keep)
+        Gas gas;
+        Kokkos::View<const int*, Memory> cells{}, start{}, low{};  // bucket b: cells(start(b) .. start(b + 1)); its lowest face block
+        Kokkos::View<int*, Memory> flags{};
+        Kokkos::View<unsigned long long*, Memory> ticket{};
+        Kokkos::View<long long[2], Memory> count{};  // fallbacks, by pass
+        unsigned long long base = 0;                // tickets taken before this launch
+        double dt = 0;
+        int epoch = 0, faces = 0, shift = 0, pass = 0;
+        bool next_prims = false, keep = false;
+
+        KOKKOS_INLINE_FUNCTION void wait(int x) const {
+            spin_until(&flags(x), epoch);
+        }
+
+        KOKKOS_INLINE_FUNCTION void operator()(const Member& m) const {
+            int b = 0;
+            if (m.team_rank() == 0) b = static_cast<int>(fetch_add(&ticket(0), 1ULL) - base);
+            m.team_broadcast(b, 0);
+            const int first = b << shift, last = Kokkos::min(faces, (b + 1) << shift);
+            long long fallbacks_here = 0;
+            for (int f = first + m.team_rank(); f < last; f += m.team_size()) {
+                int fallbacks = 0;
+                const State value = flux(f, fallbacks, fallbacks);
+                fallbacks_here += fallbacks;
+                for (int v = 0; v < V; ++v) F(f, v) = static_cast<FluxStore>(value[v]);
+                if (keep) {
+                    const Vec a = geo.area_of(f);
+                    mag(f) = Kokkos::sqrt(dot(a, a));
+                }
+            }
+            if (fallbacks_here) fetch_add(&count(pass), fallbacks_here);
+            // Ordering: the barrier, then one thread's release (publish) for the team's rows; the waiting threads' acquire
+            // loads, then the barrier, for the rows its update reads (a fence in every thread made the kernel several times slower).
+            m.team_barrier();
+            if (m.team_rank() == 0) {
+                Kokkos::memory_fence();
+                publish(&flags(b), epoch);
+            }
+            // The lower blocks this bucket reads: all of [low(b), b) by the team when the range is short, else per cell.
+            const int from = low(b);
+            const bool by_team = b - from <= m.team_size();
+            if (by_team && from + m.team_rank() < b) wait(from + m.team_rank());
+            m.team_barrier();
+            const int end = start(b + 1);
+            for (int s = start(b) + m.team_rank(); s < end; s += m.team_size()) {
+                const int i = cells(s);
+                if (!by_team) {
+                    int seen = b;
+                    for (int k = geo.start(i); k < geo.start(i + 1); ++k) {
+                        const int x = geo.face_at(k) >> shift;
+                        if (x != seen) {
+                            wait(x);
+                            seen = x;
+                        }
+                    }
+                }
+                State sum{};
+                for (int k = geo.start(i); k < geo.start(i + 1); ++k) {
+                    const int f = geo.face_at(k);
+                    const double sign = geo.owned_at(k, f, i) ? 1.0 : -1.0;
+                    for (int v = 0; v < V; ++v) sum[v] += sign * load_l2(&F(f, v));
+                }
+                State next;
+                for (int v = 0; v < V; ++v) q(i, v) = next[v] = q(i, v) - dt * sum[v];
+                if (next_prims) {
+                    const double inv = 1.0 / geo.volume(i);
+                    const State W = primitive(make_state<D>([&](int v) { return next[v] * inv; }), gas);
+                    for (int v = 0; v < V; ++v) prim(i, v) = W[v];
+                    prim(i, V) = sound_speed(W, gas);
+                    prim(i, V + 1) = radius(geo.volume(i));
+                }
+            }
+        }
+    };
+
+    // The buckets of Update::fused for the current mesh: cell i goes to the block of its highest-numbered face; low(b) is
+    // the lowest face block of any cell in bucket b. Once per mesh (after update_cells), so a moving step builds them once
+    // (pass 2's mesh is the next pass 1's). The order of cells inside a bucket does not change any value.
+    // Used by: apply_fused().
+    void build_buckets() {
+        if (fused_stats_) exec_.fence();
+        Kokkos::Timer built;
+        const int shift = fused_shift_;
+        const int blocks = std::max(1, (faces_ + (1 << shift) - 1) >> shift);
+        if (static_cast<int>(fused_low_.extent(0)) < blocks) {
+            const int room = blocks + blocks / 8;
+            fused_start_ = Kokkos::View<int*, Memory>("hydro_fused_start", room + 1);
+            fused_low_ = Kokkos::View<int*, Memory>("hydro_fused_low", room);
+            fused_flags_ = Kokkos::View<int*, Memory>("hydro_fused_flags", room);  // zero: no epoch yet
+            fused_cursor_ = Kokkos::View<int*, Memory>("hydro_fused_cursor", room);
+        }
+        if (static_cast<int>(fused_cells_.extent(0)) != n_)
+            fused_cells_ = Kokkos::View<int*, Memory>(Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("hydro_fused_cells")), n_);
+        const Geometry geo = geometry_;
+        const auto start = fused_start_, low = fused_low_, cursor = fused_cursor_, cells = fused_cells_;
+        Kokkos::deep_copy(exec_, start, 0);
+        Kokkos::deep_copy(exec_, cursor, 0);
+        Kokkos::deep_copy(exec_, low, blocks);
+        Kokkos::parallel_for(
+            "hydro::fused_counts", Kokkos::RangePolicy<ExecSpace>(exec_, 0, n_), KOKKOS_LAMBDA(int i) {
+                int hi = 0, lo = blocks;
+                for (int k = geo.start(i); k < geo.start(i + 1); ++k) {
+                    const int x = geo.face_at(k) >> shift;
+                    hi = Kokkos::max(hi, x);
+                    lo = Kokkos::min(lo, x);
+                }
+                if (lo > hi) lo = hi;
+                fetch_add(&start(hi + 1), 1);
+                fetch_min(&low(hi), lo);
+            });
+        Kokkos::parallel_scan(
+            "hydro::fused_starts", Kokkos::RangePolicy<ExecSpace>(exec_, 0, blocks + 1), KOKKOS_LAMBDA(int k, int& sum, bool final) {
+                sum += start(k);
+                if (final) start(k) = sum;
+            });
+        Kokkos::parallel_for(
+            "hydro::fused_fill", Kokkos::RangePolicy<ExecSpace>(exec_, 0, n_), KOKKOS_LAMBDA(int i) {
+                int hi = 0;
+                for (int k = geo.start(i); k < geo.start(i + 1); ++k) hi = Kokkos::max(hi, geo.face_at(k) >> shift);
+                cells(start(hi) + fetch_add(&cursor(hi), 1)) = i;
+            });
+        buckets_blocks_ = blocks;
+        buckets_valid_ = true;
+        if (fused_stats_) {
+            exec_.fence();
+            std::printf("fused_buckets_built: ms=%.3f\n", built.seconds() * 1e3);
+            std::fflush(stdout);
+        }
+        if (fused_stats_ && builds_ % 100 == 0) bucket_stats();
+        ++builds_;
+    }
+
+    // LUNA_FUSED_STATS: how far each list entry's face block lies below its cell's bucket (the L2 window the fused update
+    // relies on), and the bucket sizes. Diagnostics only. Used by: build_buckets().
+    void bucket_stats() {
+        const int shift = fused_shift_, blocks = buckets_blocks_;
+        const Geometry geo = geometry_;
+        const auto start = fused_start_, low = fused_low_;
+        const int team = host_space ? 1 : fused_team_;
+        // Reductions, not atomics: tens of millions of increments on a few counters stalled the GPU.
+        const int edges[8] = {0, 1, 2, 4, 16, 128, 1024, 1 << 30};
+        double share[7], entries = 0;
+        for (int bin = 0; bin < 7; ++bin) {
+            const int from = edges[bin], to = edges[bin + 1];
+            long long count = 0;
+            Kokkos::parallel_reduce(
+                "hydro::fused_hist", Kokkos::RangePolicy<ExecSpace>(exec_, 0, n_),
+                KOKKOS_LAMBDA(int i, long long& sum) {
+                    int hi = 0;
+                    for (int k = geo.start(i); k < geo.start(i + 1); ++k) hi = Kokkos::max(hi, geo.face_at(k) >> shift);
+                    for (int k = geo.start(i); k < geo.start(i + 1); ++k) {
+                        const int d = hi - (geo.face_at(k) >> shift);
+                        sum += d >= from && d < to;
+                    }
+                },
+                count);
+            share[bin] = static_cast<double>(count);
+            entries += share[bin];
+        }
+        int largest = 0;
+        long long wide = 0, empty = 0;
+        Kokkos::parallel_reduce(
+            "hydro::fused_sizes", Kokkos::RangePolicy<ExecSpace>(exec_, 0, blocks),
+            KOKKOS_LAMBDA(int b, int& most) { most = Kokkos::max(most, start(b + 1) - start(b)); }, Kokkos::Max<int>(largest));
+        Kokkos::parallel_reduce(
+            "hydro::fused_wide", Kokkos::RangePolicy<ExecSpace>(exec_, 0, blocks),
+            KOKKOS_LAMBDA(int b, long long& sum) { sum += b - low(b) > team; }, wide);
+        Kokkos::parallel_reduce(
+            "hydro::fused_empty", Kokkos::RangePolicy<ExecSpace>(exec_, 0, blocks),
+            KOKKOS_LAMBDA(int b, long long& sum) { sum += start(b + 1) == start(b); }, empty);
+        std::printf("fused_buckets: build=%d blocks=%d faces_per_block=%d cells_max=%d wide_buckets=%lld empty=%lld"
+                    " entry_block_below_bucket: 0=%.4f 1=%.4f 2-3=%.4f 4-15=%.4f 16-127=%.4f 128-1023=%.4f >=1024=%.4f\n",
+                    builds_, blocks, 1 << shift, largest, wide, empty, share[0] / entries, share[1] / entries, share[2] / entries,
+                    share[3] / entries, share[4] / entries, share[5] / entries, share[6] / entries);
+        std::fflush(stdout);
+    }
+
+    // Update::fused: the flux pass and its update as FusedPass. pass: as apply(). Used by: apply().
+    template <class Flux>
+    void apply_fused(const Flux& flux, double dt, Timings* timings, int pass) {
+        if (!buckets_valid_) build_buckets();
+        Kokkos::deep_copy(exec_, Kokkos::subview(fallback_counts_, pass), 0LL);
+        FusedPass<Flux> run{flux, geometry_, q_, prims_, flux_, magnitudes_, gas_};
+        run.cells = fused_cells_;
+        run.start = fused_start_;
+        run.low = fused_low_;
+        run.flags = fused_flags_;
+        run.ticket = fused_ticket_;
+        run.count = fallback_counts_;
+        run.base = issued_;
+        run.dt = dt;
+        run.epoch = ++epoch_;
+        run.faces = faces_;
+        run.shift = fused_shift_;
+        run.pass = pass;
+        run.next_prims = pass == 1;
+        run.keep = cache_magnitudes_ && (pass == 1 || (motion_ == Motion::static_mesh && !magnitudes_valid_));
+        const int team = host_space ? 1 : fused_team_;
+        Kokkos::Timer launch;
+        if (fused_stats_) {
+            std::printf("fused_launch: epoch=%d pass=%d blocks=%d base=%llu team=%d\n", run.epoch, pass, buckets_blocks_, issued_, team);
+            std::fflush(stdout);
+        }
+        Kokkos::parallel_for("hydro::fused", Kokkos::TeamPolicy<ExecSpace>(exec_, buckets_blocks_, team), run);
+        issued_ += static_cast<unsigned long long>(buckets_blocks_);
+        if (fused_stats_) {
+            unsigned long long taken = 0;
+            Kokkos::deep_copy(exec_, taken, Kokkos::subview(fused_ticket_, 0));
+            exec_.fence();
+            std::printf("fused_done: epoch=%d ms=%.3f tickets=%llu expected=%llu\n", run.epoch, launch.seconds() * 1e3, taken, issued_);
+            std::fflush(stdout);
+        }
+        if (run.keep) magnitudes_valid_ = true;
+        prims_ready_ = run.next_prims;
+        phase_end(timings, &Timings::fluxes);
+    }
+
 private:
+    static int env_int(const char* name, int fallback) {
+        const char* s = std::getenv(name);
+        return s ? std::atoi(s) : fallback;
+    }
+    static constexpr bool host_space = Kokkos::SpaceAccessibility<Kokkos::HostSpace, Memory>::accessible;
     ExecSpace exec_;
     Mesh* mesh_;
     Gas gas_;
@@ -1015,6 +1316,16 @@ private:
     FaceFluxes flux_;
     Geometry geometry_;
     MeshStats mesh_stats_;
+    // Update::fused (build_buckets, apply_fused): buckets of the current mesh, face blocks of 2^fused_shift_ faces
+    // (LUNA_FUSED_SHIFT, default 10), teams of fused_team_ threads (LUNA_FUSED_TEAM, default 128), the tickets taken so
+    // far and the flags' epoch (one per launch, so the flags are never cleared).
+    Kokkos::View<int*, Memory> fused_cells_, fused_start_, fused_low_, fused_flags_, fused_cursor_;
+    Kokkos::View<unsigned long long*, Memory> fused_ticket_{"hydro_fused_ticket", 1};
+    unsigned long long issued_ = 0;
+    int epoch_ = 0, buckets_blocks_ = 0, builds_ = 0;
+    bool buckets_valid_ = false;
+    int fused_shift_ = env_int("LUNA_FUSED_SHIFT", 10), fused_team_ = env_int("LUNA_FUSED_TEAM", 128);
+    bool fused_stats_ = std::getenv("LUNA_FUSED_STATS") != nullptr;
 };
 
 }  // namespace hydro

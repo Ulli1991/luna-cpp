@@ -178,7 +178,9 @@ HostCells rough_state(int n, const hydro::Gas& gas) {
 }
 
 // Display name of an update loop. Used by: mesh_tests, moving_step_tests, lattice_tests.
-const char* name(hydro::Update u) { return u == hydro::Update::per_cell ? "per cell" : "per face"; }
+const char* name(hydro::Update u) {
+    return u == hydro::Update::per_cell ? "per cell" : u == hydro::Update::fused ? "fused" : "per face";
+}
 
 // Precision: a hydro policy; with float face rows a cell's areas close only to ~1e-7, so a uniform state stays uniform only to that.
 template <class Riemann, class Precision = hydro::DefaultPrecision<3>>
@@ -519,7 +521,7 @@ void moving_step_tests(Check& check, const std::string& name_of_precision, doubl
     const hydro::Gas gas{5.0 / 3.0};
     const int n = 4096;
     const Points points = make_points("jittered", n);
-    for (const auto update : {hydro::Update::per_face, hydro::Update::per_cell}) {
+    for (const auto update : {hydro::Update::per_face, hydro::Update::per_cell, hydro::Update::fused}) {
         const std::string head = "moving step, " + name_of_precision + ", " + name(update) + ": ";
         auto make = [&](typename FV::Mesh& mesh) {
             mesh.update(to_device(points));
@@ -576,6 +578,32 @@ void moving_step_tests(Check& check, const std::string& name_of_precision, doubl
             check.expect(std::memcmp(qa.data(), qb.data(), qa.span() * sizeof(double)) == 0, head + "two identical runs give the same bits over 15 steps");
         }
     }
+    {  // The fused loop computes the per-face loop's fluxes and sums them in the same list order, in face blocks of 64 here
+       // (500 blocks, so teams wait on each other): the same values; contraction of the inlined flux may move the last bits.
+        typename FV::Mesh mesh_a(Exec{}, 1.0), mesh_b(Exec{}, 1.0);
+        for (auto* mesh : {&mesh_a, &mesh_b}) {
+            mesh->update(to_device(points));
+            mesh->update_cells();
+        }
+        FV a(Exec{}, mesh_a, gas, 1, hydro::Update::per_face, hydro::Limiter::face_centroid, hydro::Motion::moving);
+        setenv("LUNA_FUSED_SHIFT", "6", 1);
+        FV b(Exec{}, mesh_b, gas, 1, hydro::Update::fused, hydro::Limiter::face_centroid, hydro::Motion::moving);
+        unsetenv("LUNA_FUSED_SHIFT");
+        set_state(a, mesh_a, blast(mesh_a, 0, gas));
+        set_state(b, mesh_b, blast(mesh_b, 0, gas));
+        for (int s = 0; s < 15; ++s) {
+            a.step(a.time_step(0.3));
+            b.step(b.time_step(0.3));
+        }
+        const HostCells qa = host_state(a, mesh_a), qb = host_state(b, mesh_b);
+        double worst = 0;
+        for (int i = 0; i < n; ++i)
+            worst = std::max(worst, relative({qa(i, 0), qa(i, 1), qa(i, 2), qa(i, 3), qa(i, 4)}, {qb(i, 0), qb(i, 1), qb(i, 2), qb(i, 3), qb(i, 4)}));
+        const bool bits = std::memcmp(qa.data(), qb.data(), sizeof(double) * 5 * n) == 0;
+        const double within = std::is_same_v<typename Precision::flux, float> ? 1e-5 : 1e-12;  // float rows: as the loop test
+        check.expect(worst < within, "moving step, " + name_of_precision + ": the fused and the per-face loop agree over 15 steps (" +
+                                        sci(worst) + (bits ? ", same bits)" : ")"));
+    }
 }
 
 // An exact lattice: cospherical corners give faces of zero area and no flux; every loop and order stays finite and conserved.
@@ -587,7 +615,7 @@ void lattice_tests(Check& check, const std::string& solver) {
     const int n = static_cast<int>(points.size());
     for (const auto motion : {hydro::Motion::static_mesh, hydro::Motion::moving})
         for (int order = 0; order <= 1; ++order)
-            for (const auto update : {hydro::Update::per_cell, hydro::Update::per_face}) {
+            for (const auto update : {hydro::Update::per_cell, hydro::Update::per_face, hydro::Update::fused}) {
                 const bool moving = motion == hydro::Motion::moving;
                 if (moving && order == 0) continue;  // the moving mesh is second order
                 const std::string what = solver + ", lattice, " + (moving ? "moving" : "static") + ", order " +
