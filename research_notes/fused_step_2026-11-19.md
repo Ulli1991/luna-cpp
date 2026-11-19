@@ -15,6 +15,19 @@ Numbers without a job id are from the profile of 2026-11-18 (`research_notes/pro
 fluxes 5.03, update 4.23, mesh + cells 8.37, rest 0.14). One A100 at 1305 MHz. At 128³ 1 ms of a step is 0.477 ns/cell,
 and 1 B/cell of DRAM traffic takes 1.53 µs at 1.37 TB/s.
 
+**Answer first.**
+- **The design (sections 1-5).** Only two chains of gathered passes can share a kernel: each pass's fluxes with its
+  update, and pass 2 with the next sweep. dt and the mesh update are global barriers between the rest. Without halos
+  or recomputation they can be ordered by face blocks, buckets and flags.
+- **The prototype (section 6).** The most valuable of them, the flux pass and its update in one kernel
+  (`--update=fused`), gives the same bits as today's path everywhere and cuts those passes' DRAM traffic by 36 %. But it
+  is **14 % slower** on the whole step at 128³ and 256³ (whole run 0.0845 → 0.0759 G at 128³). The update phase
+  inherits the flux code's occupancy (27 % of warps) and is no faster from L2 there than alone from DRAM; waits and the
+  bucket build come on top.
+- **0.2 G (section 7)** is not reachable by fusion in this code. It needs the mesh at its speed of light (about 4.3 ms,
+  1.9× beyond step-levers, measured here at 8.1 ms in Sedov) and the hydro at about 6.2 ms (2.4× beyond today). The
+  hydro side is register and latency work on the flux and sweep code, not fewer passes.
+
 ## 1. Every pass over gathered data in a moving step today
 
 "Gathered" means rows of other cells (or faces) read through an index. DRAM bytes per cell are read + write from
@@ -172,4 +185,133 @@ the step, not a structural one: no restructuring within the two-pass scheme remo
 
 ## 6. Prototype
 
-(Filled in below as the levers are measured, one per commit.)
+### F1: `--update=fused` (`Update::fused`, `src/hydro/finite_volume.hpp`)
+
+**Code.**
+- `FusedPass<Flux>`: one Kokkos team per face block. Teams of 128 threads (`LUNA_FUSED_TEAM`) and blocks of
+  2^10 = 1024 faces (`LUNA_FUSED_SHIFT`), so a bucket holds about 130 cells, about one per thread.
+- The flux phase is `hydro::fluxes`'s body; the update phase is `hydro::update`'s body, with each row value read by
+  `ld.global.cg`.
+- `build_buckets()` runs once per mesh (three small kernels: counts with the lowest face block per bucket, a scan, a
+  fill). The scheduling state is a ticket counter, one flag per block, and an epoch per launch, so the flags are never
+  cleared.
+- Memory: +4 B/cell (the bucket lists) and 16 B a block.
+- `LUNA_FUSED_STATS=1` prints, at the first bucket build and every 100th, how far below its cell's bucket each list
+  entry's face block lies, and the bucket sizes.
+
+**Run.** `hydro_sedov <side> jittered --moving --update=fused`, `hydro_wave3d ... --update=fused`;
+`scripts/fused_step_a100.sh` (modes `bits`, `speed`, `tend`, `mesh`) and `scripts/fused_ncu_a100.sh` (Nsight Compute).
+
+**Measured** on the merged tree: main aac2bb1, voronoi-cpp 1741a1a, the precision levers' defaults (`grad16`, float face
+centroids, int32 steps). One A100 at 1305 MHz. Logs are in `/raven/u/uli/voronoi-cpp-joblogs/fused-step/`.
+
+| | `--update=face` | `--update=fused` | job |
+|---|---|---|---|
+| 128³, 40 steps, fenced medians: fluxes + update (both passes) | 5.05 + 4.25 = 9.30 ms | 12.47 ms | 32580042 (3 rounds, within 0.03 ms) |
+| 128³ step | 23.12 ms (0.0907 G) | 26.33 ms (0.0796 G), +13.9 % | same |
+| 256³ fluxes + update | 39.6 + 32.4 = 72.1 ms | 96.5 ms | same (2 rounds) |
+| 256³ step | 169.5 ms (0.0990 G) | 193.8 ms (0.0866 G), +14.3 % | same |
+| whole run to 1e4 yr, 128³: GPU s, G cell updates/s | 8.66 s, 0.0845 | 9.64 s, 0.0759 | 32580044 |
+| whole run, 256³ | 168.3 s, 0.0916 | 187.0 s, 0.0825 | same |
+| peak B/cell (steps) | 2251.8 | 2255.9 | 32580042 |
+| bucket build per step (128³) | — | 0.75 ms | 32580042 |
+
+**Bits.** Identical everywhere:
+- Sedov 128³ Q, positions and volumes after 40 and 50 steps, moving and static, and at 256³ after 40 steps.
+- Whole runs to 1e4 yr at 128³ and 256³: the same Q hash, 349 / 919 steps, 175,033 / 1,591,036 fallbacks, and field L1
+  0.06481, 0.02102, 0.01702 / 0.03774, 0.01075, 0.00990.
+- The 3D sound wave at 1e-3 and 1e-6 (L1/amp 4.3193e-3, 3.6839e-3) and the vortex 64 (L1 4.425e-4, 1.246e-3, 6.196e-4):
+  the same npy files.
+- The hydro unit test on the A100 (ctest 5/5, job 32580047) and on the host (job 32582313): the fused and the per-face
+  loop agree bit for bit in all four precisions, and two fused runs give the same bits.
+
+So the loop is deterministic and exactly the scheme's arithmetic: the same values, the same order of sums.
+
+**Nsight Compute** (job 32580046, Sedov 128³ step about 10, caches flushed per kernel; DRAM B/cell read + write):
+
+| | pass 1 | pass 2 |
+|---|---|---|
+| face: fluxes + update | 2.21 + 2.05 ms; (649 + 315) + (1078 + 48) = 2090 B/cell | 2.55 + 2.18 ms; 2274 B/cell |
+| fused | 5.28 ms; 977 + 356 = 1333 B/cell | 6.15 ms; 1063 + 485 = 1548 B/cell |
+
+- Registers: fluxes 88/92, update 44, fused 90/94. Warps active: fluxes 24 %, update 60 %, fused 27 %.
+- L2 traffic: 10.3 GB (fluxes + update) against 16.2 GB (fused), pass 1.
+
+**Where the time goes** (fused at 128³, ms for pass 1 / pass 2; each part switched off in turn by a measurement-only
+switch, since removed; jobs 32579591, 32579022):
+
+| fused kernel with | pass 1 | pass 2 |
+|---|---|---|
+| the flux phase only | 3.08 | 3.26 |
+| flux phase + waits, no update | 3.14 | 3.33 |
+| flux + update phases, no waits | 5.00 | 5.57 |
+| everything | 6.37 | 7.24 |
+| `--update=face`: fluxes, update | 2.85, 2.1 | 3.3, 2.2 |
+
+1. **The flux phase** costs what `hydro::fluxes` costs (3.1 against 2.9-3.3 ms).
+2. **The update phase** costs 1.9-2.3 ms, the same as the update kernel. Its DRAM bytes halve (above), but it runs at the
+   flux code's occupancy (27 % of warps instead of 60 %), and there it is latency-bound on L2. The DRAM bandwidth it no
+   longer needs was not what limited it at that occupancy.
+3. **The waits** cost 1.4-1.7 ms. 42 % of list entries lie in lower face blocks than their cell's bucket (6 % at 128 or
+   more blocks below), so 54 % of the buckets wait cell by cell, and every acquire load costs the SM its L1 lines.
+4. **The bucket build** costs 0.75 ms a step.
+
+Even with 3 and 4 at zero, F1 would only match today's 9.3 ms.
+
+**What the prototype taught on the way** (rows in docs/tried.md):
+- Kokkos's desul atomics on the 64-bit ticket made a do-nothing team cost 8.3 ms a launch (one contended counter).
+  libcu++'s `cuda::atomic_ref` removed that.
+- desul's `atomic_load`, a compare-and-swap per spin, together with 64-bit `atomic_inc` on a few counters in the
+  bucket statistics, made 128³ appear to hang. Spins are now acquire loads with `__nanosleep`; the statistics are
+  reductions.
+
+**Verdict on F1.** Deterministic, the same bits, 4 B/cell, and 14 % slower on the whole step at both sizes. It stays
+as an option (`--update=fused`), not the default; the owner decides whether to keep the code.
+
+### F2 and the rest: not built
+
+F2 (pass 2 with the next sweep) rests on the premise F1 has just measured false: that a gathered phase gains when its
+inputs sit in L2.
+- The sweep already runs at 23 % of warps with 80 % L2 hits.
+- Fusing it into pass 2 would add F1's waits and a second bucket build per step.
+- It would run pass 2's flux phase at the sweep's 118 registers.
+
+F3 (`keep_centroids` and `drift` folded) is worth at most 0.3 ms, and the drift alone was measured with no change
+before. Neither is worth a commit.
+
+## 7. Conclusions, with the budget measured
+
+**The mesh at step-levers speed** (job 32580044):
+- Sedov 128³ to 1e4 yr, the same luna-cpp (`pin-1741a1a` 0eaa641), medians of fenced phases.
+- voronoi-cpp 1741a1a: mesh + cells 6.84 + 2.43 = 9.27 ms. Step-levers 242d218: 5.85 + 2.25 = 8.10 ms (−12.6 %). The
+  hydro and the Q hash are unchanged.
+- In the 40-step medians of main (the order still fresh), mesh + cells is 8.28 ms with 1741a1a; step-levers would make
+  it about 7.2.
+
+**Budget at 128³, measured where possible.**
+- Today, main aac2bb1: 23.12 ms (0.091 G over 40 steps, 0.0845 over a whole run): sweep phase 5.40, fluxes 5.05,
+  update 4.25, mesh + cells 8.28, rest 0.13.
+- With step-levers: about 22 ms.
+- 0.2 G needs 10.5 ms:
+  - **mesh about 4.3 ms**: 1.7-1.9× beyond step-levers, at its speed of light, which is voronoi-cpp's work;
+  - **hydro about 6.2 ms**: 2.4× beyond today's 14.8.
+
+**Is 0.2 G reachable?** Not by fusion within the two-pass scheme in this code.
+- The one fusion with the largest saving on paper (F1) removes 36 % of its passes' DRAM bytes and is still 14 % slower.
+  These gathered kernels are bound by the occupancy and latency of the flux code (88-94 registers, a quarter of the
+  warps), not by DRAM bytes.
+- A phase fused into a kernel inherits that occupancy.
+- What the hydro would need for 6.2 ms:
+  - the flux evaluation at about 45 % of FP64 peak, against 23-28 % today: more warps or more independent work per
+    warp at the same registers;
+  - a sweep at about 1.5-1.8 ms;
+  - an update at its bytes.
+  
+  None of these is a fusion. They are register and latency work on the flux and sweep code. Earlier attempts at it
+  (launch bounds, deeper pipelining, shared-memory sums) were measured slower; see docs/tried.md.
+
+**Requests to voronoi-cpp** (section 5) are withdrawn as far as F1 needs them:
+- face numbering by cell would cut F1's waits, not its update phase;
+- buckets from `update_cells()` would save 0.75 ms of a loop that is 3.2 ms behind.
+
+The mesh's own speed of light (about 4.3 ms of its 8.1) remains the larger lever, and that is voronoi-cpp's.
