@@ -202,7 +202,7 @@ the step, not a structural one: no restructuring within the two-pass scheme remo
 **Run.** `hydro_sedov <side> jittered --moving --update=fused`, `hydro_wave3d ... --update=fused`;
 `scripts/fused_step_a100.sh` (modes `bits`, `speed`, `tend`, `mesh`) and `scripts/fused_ncu_a100.sh` (Nsight Compute).
 
-**Measured** on the merged tree: main aac2bb1, voronoi-cpp 1741a1a, the precision levers' defaults (`grad16`, float face
+**Measured** on the merged tree: main aac2bb1 (main 5b3f706, merged after, changes only the 2D default precision and docs, so the 3D numbers hold for it), voronoi-cpp 1741a1a, the precision levers' defaults (`grad16`, float face
 centroids, int32 steps). One A100 at 1305 MHz. Logs are in `/raven/u/uli/voronoi-cpp-joblogs/fused-step/`.
 
 | | `--update=face` | `--update=fused` | job |
