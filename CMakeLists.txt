@@ -89,9 +89,9 @@ if(BUILD_TESTING)
         add_test(NAME ${test} COMMAND ${test}_test)
         set_tests_properties(${test} PROPERTIES TIMEOUT ${hydro_test_timeout})
     endforeach()
-    # luna-cpp #30 (points pile into a squeezed low-density slab): the reproducer's gate, off until #30 is fixed (ctest -R issue30 shows it).
+    # luna-cpp #30 (points pile into a squeezed low-density slab): the reproducer with derefinement (f = 1e-2) reaches t = 0.35 in 60000 steps.
     add_test(NAME hydro1d_issue30 COMMAND hydro1d_cases_test issue30)
-    set_tests_properties(hydro1d_issue30 PROPERTIES TIMEOUT ${hydro_test_timeout} DISABLED TRUE)
+    set_tests_properties(hydro1d_issue30 PROPERTIES TIMEOUT ${hydro_test_timeout})
     # LUNA's fixed-grid steps (scripts/luna_grid_bits.py ci).
     target_compile_definitions(grid_test PRIVATE LUNA_GRID_DATA="${CMAKE_CURRENT_SOURCE_DIR}/src/test/data/luna_grid")
 endif()
