@@ -1,6 +1,7 @@
 // A rollout of the 2D or 3D finite-volume step at a fixed dt and its reverse-mode derivative, for optimisers in Python
 // (scripts/examples/rollout.py): the KH twin experiment, the field-level inference and the emergence examples. The mesh is the
 // Voronoi mesh of a regular n^D lattice in the periodic unit box (the Cartesian grid), static or moving.
+#include "build_info.hpp"
 #include "finite_volume.hpp"
 #include "mesh_derivative.hpp"
 
@@ -336,6 +337,7 @@ int main(int argc, char** argv) {
             return 0;
         }
     Kokkos::ScopeGuard kokkos(argc, argv);
+    luna::print_build_info();
     DeviceMemory::start();
     const int dim = std::stoi(flag(argc, argv, "--dim", "2"));
     return dim == 3 ? serve<3>(argc, argv) : serve<2>(argc, argv);

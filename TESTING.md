@@ -89,8 +89,12 @@ The move from the last pin, 1741a1a to 7da61fb (2026-11-23; luna-cpp branch `vor
   Shu-Osher and Woodward-Colella at N = 1024, static and moving; 2D KH 256², 300 steps, static and moving; the 3D vortex
   64 state, static and moving. Only the device flip counts differ, by a few in 10⁶, as between two runs of one binary.
   The rounding allowance for moving 3D was not needed for this move.
-- Stuck steps and field L1 (job 32906612): [results].
-- Speed (job 32906612): [moving step at 128³ and 256³: G cell updates/s, mesh part in ms, B/cell].
+- Stuck steps and field L1 (job 32906612): moving Sedov to 1e4 yr, two runs per build, at 128³ (349 steps) and 256³
+  (919 steps): no stuck step, local repair or rebuild; all four runs of a size end with the same Q, x and volume, the
+  256³ ones included. Field L1 of rho, v_r, P equal to the printed digits: 0.06481, 0.02102, 0.01702 at 128³ and
+  0.03774, 0.01075, 0.00990 at 256³.
+- Speed (job 32906612; docs/measurements.md, "voronoi-cpp 1741a1a to 7da61fb"): the moving step 5.2 % faster at 128³
+  and 1.8 % at 256³, the mesh part 16 % and 6.7 % faster, 97 B/cell less; static unchanged.
 
 Earlier moves of the pin (the same checks, then with `scripts/pin_*.sh`, now `scripts/voronoi_*.sh`): abd3d39 to
 1741a1a (2026-11-18), in docs/measurements.md ("voronoi-cpp abd3d39 to 1741a1a"):

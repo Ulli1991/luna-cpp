@@ -1,6 +1,7 @@
 // The Sod tube's six parameters theta = (rho_L, P_L, u_L, rho_R, P_R, u_R) and the derivatives of a final-state objective with respect
 // to them, by the hand-written tangents (FiniteVolume<1>::step_tangent, six of them) and adjoint (step_adjoint, one), at a fixed dt.
 // The problem is astronomix's shock-tube sensitivity setup (arXiv:2607.18176 sec. 5.2); `usage` below has the numbers and objectives.
+#include "build_info.hpp"
 #include "finite_volume_1d.hpp"
 
 #include <algorithm>
@@ -286,6 +287,7 @@ int main(int argc, char** argv) {
             return 0;
         }
     Kokkos::ScopeGuard kokkos(argc, argv);
+    luna::print_build_info();
     const double gamma = std::stod(flag(argc, argv, "--gamma", "1.6666666666666667"));
     const hydro::Limiter limiter = limiter_of(flag(argc, argv, "--limiter", "minmod"));
     const int order = std::stoi(flag(argc, argv, "--order", "1"));

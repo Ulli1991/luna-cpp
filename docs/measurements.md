@@ -16,6 +16,22 @@ README speed table, `grad32`, job 31954615 at 1305 MHz: static HLLC 0.170 at 2.1
 
 voronoi-cpp 2c8c509 to 6ead543 (circumcentres in grid steps #45, edge representatives #48, step kernels, incremental face numbering, ring re-walk), job 32269986, both trees in the same A100 job (SM clock not recorded), two rounds: whole moving step 0.0704 to 0.0729 at 128³ and 0.0737 to 0.0762 at 256³, the mesh update in it 0.279 to 0.323 G; static 0.170 to 0.169. Memory moving 2255 to 2236 B/cell at both sizes (39410 to 39076 MB in use at 256³), static 2185 to 2166. The README's moving row and our memory are these after values.
 
+voronoi-cpp 1741a1a to 7da61fb, 2026-11-23: the last pin against voronoi-cpp main of 2026-11-23, when the submodule gave way to fetching voronoi-cpp's latest main (README, "Install and build"). Old tree: luna-cpp main 5ff2011 with its submodule at 1741a1a (`git archive` of both); new tree: branch `voronoi-latest` b317f20, the same solver code, voronoi-cpp fetched at 7da61fb. One A100 40 GB at 1305 MHz (application clock, sampled every second). Scripts: `scripts/voronoi_bits_a100.sh`, `voronoi_speed_a100.sh`, `voronoi_ci_host.sh`; logs in `/raven/u/uli/voronoi-cpp-joblogs/latest/`.
+- Builds and tests: A100 ctest 5 of 5 (job 32906593). CI's host steps (job 32906592: gcc 15, host Kokkos with OpenMP, 2 threads, voronoi-cpp from a local checkout with `-DLUNA_VORONOI_COMMIT=7da61fb`): ctest 5 of 5 with sanitizers off and on, lint clean.
+- Bits (job 32906593): all equal. Q, x and volume of Sedov 128³ after 50 steps on static, moving, order 0, per-cell moving, HLL moving and double moving; moving Sedov 128³ to 1e4 yr (349 steps); 1D Sod, Shu-Osher, Woodward-Colella (N = 1024, static and moving); 2D KH 256² (300 steps, static and moving); the 3D vortex 64 state (static and moving). Device flip counts differ by a few in 10⁶, as between two runs of one binary.
+- Stuck steps and accuracy (job 32906612): moving Sedov to 1e4 yr, two runs per build: none stuck, no local repair, no rebuild at 128³ (349 steps) or 256³ (919 steps); the four runs of each size end with the same Q, x and volume. Field L1 of rho, v_r, P: 0.06481, 0.02102, 0.01702 at 128³ and 0.03774, 0.01075, 0.00990 at 256³, both builds.
+- Speed (job 32906612, Sedov jittered, default precision, 40 steps, three rounds alternating old and new; G cell updates/s from the unfenced step wall time, phases from a fenced run, memory from `--memory`; medians of the rounds). GPU seconds to 1e4 yr: 8.73 to 8.23 at 128³, 169.3 to 166.0 at 256³.
+
+| | 128³ old | 128³ new | 256³ old | 256³ new |
+|---|---|---|---|---|
+| moving step, G cell updates/s | 0.0901 | 0.0948 (+5.2 %) | 0.0984 | 0.1001 (+1.8 %) |
+| moving, step wall ms | 23.29 | 22.13 | 170.51 | 167.53 |
+| mesh update (`mesh`) ms, fenced | 6.00 | 5.01 | 36.88 | 34.40 |
+| cell update (`cells`) ms, fenced | 2.28 | 2.10 | 16.75 | 16.19 |
+| moving, peak B/cell | 2252 | 2155 | 2252 | 2155 |
+| static step, G cell updates/s | 0.2273 | 0.2276 | 0.2327 | 0.2328 |
+| static, peak B/cell | 1107 | 1107 | 1107 | 1107 |
+
 voronoi-cpp abd3d39 to 1741a1a, 2026-11-18 (step-2x: one-pass cell sums from a stored |A·d| per face, dirty faces and their rings in one kernel, CUB's select for the touched slots, incremental cell lists up to n/2 created tetrahedra, and re-sorting on by default every 25 updates). Old tree: luna-cpp main 68d1e65; new tree: branch `pin-1741a1a`, which differs in the pin and in keeping re-sorting off explicitly (`FiniteVolume::no_resort` in `fast_layout` and in the constructor when the caller set no layout, `hydro_wave3d --plain-faces`; `hydro_sedov --every` already defaulted to 0). The API needed no other change. Scripts: `scripts/pin_bits_a100.sh`, `pin_speed_a100.sh`, `pin_ci_host.sh`; logs in `/raven/u/uli/voronoi-cpp-joblogs/pin-1741a1a/`.
 - Builds and tests: A100 ctest 5 of 5 (job 32540741). CI's host steps (job 32540744: gcc 15, host Kokkos with OpenMP, 2 threads): ctest 5 of 5 with sanitizers off and on, lint clean.
 - Bits (job 32540741, 1305 MHz): Q, x and volume equal on static, order 0, moving and per-cell moving Sedov 128³ (50 steps); HLL moving differs in Q only. 1D Sod, Shu-Osher, Woodward-Colella (N = 1024, static and moving) and 2D KH 256² (300 steps, static and moving) equal. To 1e4 yr: Q differs at 128³ (x and volume equal), Q, x and volume at 256³ (job 32540742); the stored |A·d| changes the last bits of the cell sums.
