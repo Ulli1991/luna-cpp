@@ -171,6 +171,9 @@ step's time over the forward's) [M]:
   - luna-cpp's 1D derivative kernels are the correctness-first ones of L2; its adjoint recomputes the four faces around each cell.
   - luna-cpp's 1D forward is not its optimised path (the fused 3D/2D kernels are).
   - The static 2D/3D derivatives (2.1×/2.5× of a forward at 128³) are the optimised ones.
+- **Known gap, not a measured limit** (owner, 2026-11-30): luna-cpp's 1D derivative kernels are the correctness-first ones, about
+  2× behind LUNA's JAX derivatives. Nobody has profiled or tuned them; the 1D derivatives have not had the speed-of-light work
+  the 3D step had.
 - **Memory:**
   - our tape is 24 B/cell per step stored, on the device;
   - LUNA's device peak was 5656 MiB at 8.4M cells and 20 steps (707 B/cell), the tape included.
