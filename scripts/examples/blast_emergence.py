@@ -65,7 +65,7 @@ def main(argv):
     dt = 0.25 * dx / np.sqrt(GAMMA * (GAMMA - 1.0) * E_MAX)
     tgt = render(n, word, E_FLOOR, 4.0 * E_FLOOR)
     N = n * n
-    r = Rollout(binary, 2, n, steps, dt, work, moving=moving, tag="blast")
+    r = Rollout(binary, 2, n, steps, dt, work, moving=moving, tag="blast", jitter=0.15 if moving else 0.0)
 
     def U0_of(theta):
         U = np.zeros((n, n, 4))
