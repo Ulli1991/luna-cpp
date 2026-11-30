@@ -53,7 +53,8 @@ def flags(config):
 
 def one(binary, out, s, p, n, config):
     name = f"{out}/{s}_{p}_{n}_{config}.npy"
-    args = [binary, p, str(n), "--moving", f"--steps={200 * n}", "--repeats=1", f"--out={name}", *flags(config)]
+    args = [binary, p, str(n), "--moving", f"--steps={200 * n}", "--repeats=1", f"--out={name}", *flags(config),
+            f"--max-wall={os.environ.get('MAX_WALL', '900')}"]  # a run cut by the wall counts as not reaching t_end
     if s == "moving-wide":
         args.append(f"--pad={lad.pad(p)}")
     if p in lad.pr.LINEAR:
