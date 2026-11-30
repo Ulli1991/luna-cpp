@@ -13,12 +13,14 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
 
 // What --help prints.
-static const char usage[] = R"(Usage: rollout --dim=2|3 --n=<cells a side> --steps=<k> --dt=<dt> [--gamma=5/3] [--moving] [--courant=0.3]
+static const char usage[] = R"(Usage: rollout --dim=2|3 --n=<cells a side> --steps=<k> --dt=<dt> [--gamma=5/3] [--moving] [--courant=0.3] [--jitter=0]
+  jitter: the lattice's points moved by up to +- jitter of a cell (seeded); the moving mesh needs > 0 (degenerate vertices otherwise).
   serve: one command a line on stdin, one answer a line (paths are raw float64 files, C order):
     forward <U0 in> <final out>     U0: N x V intensive (rho, rho v, E) at the lattice cells; runs the steps, keeping the tape;
                                     final: N x (V + D + 1) rows of (Q extensive, x, volume). Answers "ok <ms> <cfl violations>".
@@ -114,7 +116,11 @@ struct Rollout {
     PointTape xtape;
     std::vector<double> V0;
 
-    static Points lattice(int side, const exact_predicates::BoxN<D>& box) {
+    // jitter: each coordinate moved by up to +- jitter of a cell (seeded), then quantised; 0 keeps the lattice (the Cartesian grid,
+    // whose Voronoi vertices are all degenerate: zero-length faces, where the moving geometry's derivative is undefined).
+    static Points lattice(int side, const exact_predicates::BoxN<D>& box, double jitter) {
+        std::mt19937_64 rng(5);
+        std::uniform_real_distribution<double> unit(-1.0, 1.0);
         int n = 1;
         for (int a = 0; a < D; ++a) n *= side;
         Points x("x0", n);
@@ -124,7 +130,7 @@ struct Rollout {
             for (int a = D - 1; a >= 0; --a) {  // C order: the last axis fastest
                 const int k = r % side;
                 r /= side;
-                h(i, a) = std::floor((k + 0.5) / side / box.step) * box.step;
+                h(i, a) = std::floor((k + 0.5 + jitter * unit(rng)) / side / box.step) * box.step;
             }
         }
         Kokkos::deep_copy(x, h);
@@ -136,9 +142,9 @@ struct Rollout {
         return m;
     }
 
-    Rollout(int side_, int steps_, double dt_, double gamma, bool moving_, double courant_)
+    Rollout(int side_, int steps_, double dt_, double gamma, bool moving_, double courant_, double jitter)
         : n(static_cast<int>(std::pow(side_, D))), side(side_), steps(steps_), dt(dt_), courant(courant_), moving(moving_), box(1.0),
-          x0(lattice(side_, box)), mesh(Exec{}, box),
+          x0(lattice(side_, box, jitter)), mesh(Exec{}, box),
           fv(Exec{}, built(mesh, x0), hydro::Gas{gamma}, 1, hydro::Update::per_face, hydro::Limiter::face_centroid,
              moving_ ? hydro::Motion::moving : hydro::Motion::static_mesh) {
         auto hv = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, mesh.volume());
@@ -274,7 +280,8 @@ template <int D>
 int serve(int argc, char** argv) {
     const bool moving = has(argc, argv, "--moving");
     Rollout<D> r(std::stoi(flag(argc, argv, "--n", "64")), std::stoi(flag(argc, argv, "--steps", "100")), std::stod(flag(argc, argv, "--dt", "1e-3")),
-                 std::stod(flag(argc, argv, "--gamma", "1.6666666666666667")), moving, std::stod(flag(argc, argv, "--courant", "0.3")));
+                 std::stod(flag(argc, argv, "--gamma", "1.6666666666666667")), moving, std::stod(flag(argc, argv, "--courant", "0.3")),
+                 std::stod(flag(argc, argv, "--jitter", "0")));
     const int V = Rollout<D>::V;
     std::string line;
     std::cout.precision(17);

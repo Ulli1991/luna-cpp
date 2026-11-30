@@ -10,13 +10,15 @@ import numpy as np
 
 
 class Rollout:
-    def __init__(self, binary, dim, n, steps, dt, workdir, moving=False, gamma=5.0 / 3.0, courant=0.3, tag="r"):
+    def __init__(self, binary, dim, n, steps, dt, workdir, moving=False, gamma=5.0 / 3.0, courant=0.3, tag="r",
+                 jitter=0.0):
         self.dim, self.n, self.steps, self.dt, self.moving = dim, n, steps, dt, moving
         self.V = dim + 2
         self.N = n ** dim
         os.makedirs(workdir, exist_ok=True)
-        self.f = {k: os.path.join(workdir, f"{tag}_{k}.bin") for k in ("u0", "du0", "fin", "bars", "out")}
-        flags = [f"--dim={dim}", f"--n={n}", f"--steps={steps}", f"--dt={dt!r}", f"--gamma={gamma!r}", f"--courant={courant!r}"]
+        self.f = {k: os.path.join(workdir, f"{tag}_{k}.bin") for k in ("u0", "du0", "fin", "bars", "out", "geo")}
+        flags = [f"--dim={dim}", f"--n={n}", f"--steps={steps}", f"--dt={dt!r}", f"--gamma={gamma!r}", f"--courant={courant!r}",
+                 f"--jitter={jitter!r}"]
         if moving:
             flags.append("--moving")
         self.p = subprocess.Popen([binary, *flags], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
@@ -61,6 +63,12 @@ class Rollout:
     def cfl(self, U0):
         self._write("u0", U0.reshape(self.N, self.V))
         return float(self.ask(f"cfl {self.f['u0']}")[0])
+
+    def geometry(self):
+        """The initial points (N, D) in cell order and their volumes (N,)."""
+        self.ask(f"geometry {self.f['geo']}")
+        rows = np.fromfile(self.f["geo"]).reshape(self.N, self.dim + 1)
+        return rows[:, :self.dim], rows[:, -1]
 
     def memory(self):
         peak, now = self.ask("memory")

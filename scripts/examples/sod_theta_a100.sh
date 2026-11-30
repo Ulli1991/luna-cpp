@@ -21,7 +21,8 @@ out=/ptmp/uli/luna-cpp-adx/runs/sod_theta
 mkdir -p $out
 cd $repo && git log --oneline -1
 cmake -S . -B $b -DCMAKE_BUILD_TYPE=Release -DKokkos_DIR=/u/uli/kokkos-cuda/lib64/cmake/Kokkos \
-    -DCMAKE_CXX_COMPILER=/u/uli/kokkos-src/bin/nvcc_wrapper -DLUNA_DERIVATIVE_EXAMPLES=ON > $b.cfg.log 2>&1 || { echo "configure failed"; tail -20 $b.cfg.log; exit 1; }
+    -DCMAKE_CXX_COMPILER=/u/uli/kokkos-src/bin/nvcc_wrapper -DLUNA_DERIVATIVE_EXAMPLES=ON \
+    -DLUNA_VORONOI_SOURCE=${VORONOI_SOURCE:-$repo/extern/voronoi-cpp} > $b.cfg.log 2>&1 || { echo "configure failed"; tail -20 $b.cfg.log; exit 1; }
 cmake --build $b --parallel 16 --target luna_sod_theta > $b.build.log 2>&1; echo "build exit $?"
 grep -E "warning|error" $b.build.log | grep -v "extern/" | head -40
 [[ -x $b/sod_theta ]] || exit 1
