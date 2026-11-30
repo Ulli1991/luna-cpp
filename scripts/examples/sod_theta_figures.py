@@ -79,12 +79,12 @@ def main(cpp_path, luna_path, out):
     closer = ch[:, 3]  # central: at the noisy state every cell is differentiable
     axs[1].plot(xc, closer, "kx", ms=8, label="central differences")
     axs[1].set_xlabel(r"$x$ (initial)")
-    axs[1].set_ylabel(r"sensitivity per unit length (Sod $+ 10^{-3}$ noise)")
+    axs[1].set_ylabel(r"$\delta J / \delta U_0$ per unit length")
     # The two end cells (outflow walls copy them into the ghosts) are far larger: off the scale, written in.
     lim = 1.3 * np.max(np.abs(c["dJdU0_noisy"][2:-2]))
-    axs[1].set_ylim(-lim, lim)
+    axs[1].set_ylim(-lim, 2.0 * lim)  # headroom for the legend
     ends = ", ".join(f"{v:.0f}" for v in np.concatenate([c["dJdU0_noisy"][0], c["dJdU0_noisy"][-1]]))
-    axs[1].text(0.5, 0.04, f"end cells off scale: ({ends})", transform=axs[1].transAxes, ha="center", fontsize=10)
+    axs[1].text(0.5, 0.04, f"Sod $+\\,10^{{-3}}$ noise; end cells off scale: ({ends})", transform=axs[1].transAxes, ha="center", fontsize=10)
     for a in axs:
         decorate(a)
         legend(a, fontsize=9, ncol=2)

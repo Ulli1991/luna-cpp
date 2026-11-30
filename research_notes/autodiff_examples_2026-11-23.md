@@ -98,3 +98,79 @@ LUNA differentiates its production step with JAX (`luna.autodiff.rollout.build_s
 - `sod_theta.py`: astronomix's Sod θ;
 - `kh_twin.py`: astronomix's KH twin;
 - the field-level inference (to come).
+
+## Step 3, example 1: Sod θ (1D static), against astronomix and LUNA
+
+Setup: astronomix's own [P]. [0, 1], N = 200, γ = 5/3, outflow walls, θ = (ρL, PL, uL, ρR, PR, uR) = (1, 1, 0, 0.125, 0.1, 0),
+250 fixed steps of 8e-4 to t = 0.2, J = ½∫(ρ² + v² + P²) dx. Ours: MUSCL-Hancock, minmod, HLLC, FP64. LUNA: the same scheme, limiter,
+dt and steps (LUNA `scripts/examples/autodiff/sod_theta.py`, added on its branch `autodiff-examples`).
+- **Not matched with astronomix:** their finite-volume scheme is VL2 (two stages) with PLM; their limiter is not stated.
+- **Scripts:** `src/examples/sod_theta.cpp` (driver), `scripts/examples/sod_theta.py`, `sod_theta_figures.py`, `sod_theta_a100.sh`.
+- **Runs:** A100 jobs 32907427 and 32907815, and 32908436 for the noisy map. Outputs, npz included:
+  /ptmp/uli/luna-cpp-adx/runs/sod_theta/.
+
+**The gradient** [M]:
+- **dJ/dθ:** = (0.30974, 0.58372, 0.49626, −0.67804, −0.22902, 0.13620).
+- **Our two modes agree:** adjoint against six tangents 6.5e-16 of the largest entry.
+- **LUNA's two modes agree:** grad against jacfwd 6.5e-16.
+- **The two codes agree:** luna-cpp against LUNA 3.3e-16; J itself 1.2e-15.
+
+**Against finite differences** (‖g − g_FD‖/‖g‖, astronomix's measure: the closer one-sided difference per parameter) [M]:
+
+| h | 1e-2 | 1e-3 | 1e-4 | 1e-5 | 1e-6 | 1e-7 | 1e-8 |
+|---|---|---|---|---|---|---|---|
+| luna-cpp, closer one-sided | 4.8e-2 | 6.4e-3 | 6.4e-4 | 9.9e-5 | **8.0e-6** | 9.0e-7 | 1.2e-7 |
+| luna-cpp, central | 2.7e-3 | 4.0e-4 | 7.8e-4 | 4.8e-6 | 1.3e-6 | 4.5e-7 | 2.6e-7 |
+| LUNA (JAX), closer one-sided | the same to two digits | | | | 8.0e-6 | 9.1e-7 | 9.6e-8 |
+
+- **astronomix publishes 5.9e-6 (FV) and 7.2e-6 (FD-WENO) at h = 1e-6** [P]. Ours is 8.0e-6.
+- **The residual falls as O(h)** in all three codes, as a one-sided difference must, down to 1e-7 at h = 1e-8.
+- **The central difference** reaches 1.3e-6 at h = 1e-6.
+
+**The sensitivity map dJ/dU0** (one adjoint, 200 × 3 entries) [M]:
+- **At the exactly flat Sod state:** central and one-sided differences differ from both codes' map by up to 1.8e-3 of its
+  largest entry, at the momentum and energy entries of the flat cells.
+  - **Why:** at a flat cell minmod's directional derivative, minmod(da, db), is not linear in the direction, so no derivative
+    exists there. Both codes take the same convention (0); they differ from each other by 9.7e-6 there.
+  - **This does not touch dJ/dθ:** a θ direction keeps both states flat.
+- **At Sod + 1e-3 sin(2.3 i + v)(|U0| + 1)** (no cell flat):
+  - the two codes' maps agree to 2.0e-14;
+  - ours matches central differences (h = 1e-6) at 24 entries to 8.6e-6.
+- **The end cells' entries** are 54 and 56 (momentum), against O(1) inside: the outflow wall copies them into the ghosts.
+
+**The inverse problem** [M]. Recover all six θ from the final density field alone (L = ½∫(ρ − ρ_obs)² dx), with L-BFGS-B from 8
+seeded starts (ρ, P ×exp(0.4 N), u + 0.2 N):
+- **7 of 8 starts recover θ** to 1e-9 – 2e-7, in 32–40 gradients each.
+- **One start ends in a local minimum** (L = 5.9e-4, |θ − θ*| = 0.44). LUNA ends in the same one.
+- **The two codes' paths coincide** gradient for gradient (figure).
+- **Wall time:** 12.5 s for 319 gradients (luna-cpp, the pipe included) against 9.6 s for 325 (LUNA).
+
+**Cost per gradient at astronomix's size, N = 200, 250 steps** [M]:
+
+| | luna-cpp | LUNA (JAX) |
+|---|---|---|
+| forward | 11.7 ms (with the tape) | 6.4 ms |
+| gradient, one adjoint | 27.2 ms | 21.3 ms |
+| six tangents | 70.3 ms | 13.2 ms |
+
+At N = 200 both codes are bound by launches. Ours launches one kernel per step from the host; LUNA runs one compiled scan.
+
+**Cost per step at larger N** (20 steps at the same Courant, median of 5; G cell updates/s of the forward, and each derivative
+step's time over the forward's) [M]:
+
+| N | luna-cpp forward | tangent | adjoint | LUNA forward | tangent (jvp) | gradient |
+|---|---|---|---|---|---|---|
+| 16 384 | 0.50 G | 1.65× | 3.49× | 0.50 G | 1.28× | 2.79× |
+| 131 072 | 1.77 G | 2.90× | 5.62× | 3.10 G | 1.85× | 4.39× |
+| 1 048 576 | 2.41 G | 3.39× | 6.96× | 3.37 G | 2.26× | 5.31× |
+| 8 388 608 | 2.32 G | 3.25× (0.71 G) | 6.52× (0.36 G) | 3.63 G | 2.31× (1.57 G) | 5.42× (0.67 G) |
+
+- **In 1D, LUNA's XLA step and its JAX derivatives are faster than luna-cpp's 1D kernels**: forward 1.6×, tangent 2.2×, gradient 1.9×
+  at 8.4M cells.
+- **Why** [I]:
+  - luna-cpp's 1D derivative kernels are the correctness-first ones of L2; its adjoint recomputes the four faces around each cell.
+  - luna-cpp's 1D forward is not its optimised path (the fused 3D/2D kernels are).
+  - The static 2D/3D derivatives (2.1×/2.5× of a forward at 128³) are the optimised ones.
+- **Memory:**
+  - our tape is 24 B/cell per step stored, on the device;
+  - LUNA's device peak was 5656 MiB at 8.4M cells and 20 steps (707 B/cell), the tape included.
