@@ -11,7 +11,7 @@ BSD 3-Clause, see [LICENSE](LICENSE).
 ## Where it stands
 
 - **Accuracy:** on shocks and contacts the moving mesh often beats LUNA at the same resolution, because cells follow the gas: sharper contacts on Sod, a smaller error on Shu-Osher and Woodward-Colella, and Sedov's low-density centre resolved down to 10⁻³ where fixed grids stop near 10⁻². On smooth flow the static mesh matches LUNA, and the moving mesh is second order in 3D, 2D and 1D.
-- **Speed:** in 2D and 3D LUNA is faster per cell update, by 2 to 6 times on the static hydro and more on the moving step (in 3D 1.6 times per face, static); in 1D the two are level, and ours is faster below 4M cells. The moving mesh needs fewer steps (925 against LUNA's 4035 on Sedov at 256³), but not enough fewer to win on GPU time yet.
+- **Speed:** in 2D and 3D LUNA is faster per cell update, by 2 to 6 times on the static hydro and more on the moving step (in 3D 4.8 times per cell and 1.8 times per face, static `grad16` against LUNA FP64 at 256³); in 1D the two are level, and ours is faster below 4M cells. The moving mesh needs fewer steps (925 against LUNA's 4035 on Sedov at 256³), but not enough fewer to win on GPU time yet.
 - **Scale:** 256³ cells fit on one 40 GB A100, moving or static.
 
 ## Install and build
@@ -122,7 +122,7 @@ sbatch -o <logs>/hydro-%j.out scripts/hydro_a100.sh build-cuda <out> <mode>
 
   The step is split as LUNA's: a predictor kernel stores each cell's half-step state, then a faces kernel in blocks of 128 threads computes the fluxes and the update. Every lever is in `docs/tried.md`.
 - **Stuck mesh steps.** When the mesh's device repair leaves stuck entries, voronoi-cpp's default `Fallback::cheapest` clips the cells around them again on the device and stitches them in (local repair) up to n / 64 stuck entries, and rebuilds the mesh past that or when the local repair does not finish. Before abd3d39 a few stuck entries went to a host finish and more to a rebuild. `hydro_sedov` prints `stuck_steps`, `local_repairs`, `local_cells` and `rebuilds` in its `mesh_updates` line. Moving Sedov to 1e4 yr, two runs per commit: nothing stuck at 128³; at 256³ (919 steps) one run on abd3d39 had one step with 6 stuck entries, repaired locally (49 cells, no rebuild), and ended with the same bits as the runs that did not stick. Which step sticks follows the order of the device flips' atomics, so it changes from run to run.
-- **Static meshes keep only what a step reads.** After its set-up the hydro holds the mesh arrays a static step reads (face sides, face geometry, cell lists, cell volumes and centroids, positions) and scratch of its own (`FiniteVolume::release_mesh`), and `hydro_sedov` destroys the mesh with its tetrahedra, circumcentres, repair state, rings and face numbering: 1135 instead of 2366 B/cell during the steps, the same bits and speed; `--keep-mesh` keeps the whole mesh. The peak of the run is still the mesh build and set-up, 2172 B/cell (2106 before voronoi-cpp 1741a1a).
+- **Static meshes keep only what a step reads.** After its set-up the hydro holds the mesh arrays a static step reads (face sides, face geometry, cell lists, cell volumes and centroids, positions) and scratch of its own (`FiniteVolume::release_mesh`), and `hydro_sedov` destroys the mesh with its tetrahedra, circumcentres, repair state, rings and face numbering: 1107 B/cell during the steps in `grad16` (1199 in FP64; job 33201134), the same bits and speed; `--keep-mesh` keeps the whole mesh. The peak of the run is still the mesh build and set-up, 2034 B/cell.
 - **Mesh memory layout** (voronoi-cpp's `voronoi::Layout`, [#34](https://github.com/Ulli1991/voronoi-cpp/issues/34)). In 3D the cells' face lists carry the owner bit, so the hydro reads a face's side from the list; a static mesh also numbers its faces by owner (+135 B/cell). A moving mesh does not, because renumbering every step costs the mesh more than it saves the hydro ([#53](https://github.com/Ulli1991/voronoi-cpp/issues/53)). Same bits as without; `--plain-faces` turns both off. `--every=k` re-sorts the cells along `--curve` every k steps; the hydro carries its cell arrays across (`FiniteVolume::follow_resort`), and the run's bits change with the order. Re-sorting is off unless asked for (`FiniteVolume::no_resort`), although voronoi-cpp's own default is every 25 updates: in whole Sedov runs a re-sort makes the hydro 6 to 8 % faster but itself costs about one step, and at 256³ moving it runs out of memory (research note `moving_structure_2026-11-18.md`, branch `moving-structure`).
 
 ## Results in 1D
@@ -316,35 +316,45 @@ A slice through the 3D mesh at 1e4 yr. The moving cells gather in the shell and 
 
 ## Speed
 
-Every mode on one A100 40 GB, SM clock 1305 MHz, Sedov 3D, the median of the steady steps; luna-cpp main 257cce4 on voronoi-cpp 7da61fb (a local checkout of its main), the fixed grid from the branch fixed-grid at d5afe44 (before its merge, the same kernels), one job for all sizes and modes (33171383, 2026-11-30, node ravg1184). The Voronoi modes run their default precision `grad16` (double, with float gradients stored as FP16); the fixed grid runs FP64 throughout. LUNA (MC, HLLC, its Pallas kernel, FP64) is from the earlier scaling job 31928911 on the same GPU type; LUNA has not changed since. G cell updates per second, a cell update being one whole step of one cell; peak GPU memory in GB of 10⁹ bytes.
+Every mode on one A100 40 GB (node ravg1079, SM clock 1305 MHz), Sedov 3D, 40 steps, the median step; luna-cpp main ceb5bdb on voronoi-cpp c057c98, every speed in one job (33201632, 2026-12-01). The Voronoi modes in FP64 (`--precision=double`) and in their default `grad16` (double, with float gradients stored as FP16); the fixed grid in FP64. LUNA (MC, HLLC, its Pallas kernel, FP64; the median of its 10-step windows after the first, which holds the compile) in the same job. G cell updates per second, a cell update being one whole step of one cell. Peak memory in GB of 10⁹ bytes: ours from `--memory` (the peak of all arrays the code allocates during the steps; job 33201134, same node), the fixed grid's from nvidia-smi (memory in use, CUDA context included, sampled each second, so only the runs long enough to sample), LUNA's what JAX reports in use (printed in GiB, converted). Data: [docs/data/scan_1gpu_33201632.csv](docs/data/scan_1gpu_33201632.csv).
 
 | G cell updates/s | 32³ | 64³ | 128³ | 192³ | 256³ |
 |---|---|---|---|---|---|
-| fixed grid | 0.60 | 1.50 | 1.90 | 1.96 | 1.91 |
-| static Voronoi mesh | 0.119 | 0.197 | 0.219 | 0.219 | 0.223 |
-| moving Voronoi mesh, whole step with the mesh update | 0.024 | 0.069 | 0.095 | 0.097 | 0.100 |
-| LUNA FP64 (job 31928911) | 0.016 | 0.26 | 0.68 | 0.82 | 0.85 |
-| **peak GB**, fixed grid | 0.50 | | 0.92 | 1.87 | 3.73 |
-| **peak GB**, static Voronoi mesh | | 1.31 | 3.69 | 8.94 | 34.0 |
-| **peak GB**, moving Voronoi mesh | | 1.31 | 5.82 | 16.1 | 36.0 |
+| fixed grid, FP64 | 0.596 | 1.51 | 1.90 | 1.96 | 1.91 |
+| static Voronoi mesh, FP64 | 0.110 | 0.166 | 0.192 | 0.192 | 0.197 |
+| static Voronoi mesh, `grad16` (default) | 0.118 | 0.197 | 0.219 | 0.219 | 0.223 |
+| moving Voronoi mesh, whole step, FP64 | 0.0235 | 0.0630 | 0.0848 | 0.0865 | 0.0888 |
+| moving Voronoi mesh, whole step, `grad16` (default) | 0.0241 | 0.0694 | 0.0956 | 0.0981 | 0.1008 |
+| LUNA, FP64 | 0.049 | 0.317 | 0.879 | 1.03 | 1.06 |
+| **peak GB**, fixed grid | | | | 1.96 | 3.91 |
+| **peak GB**, static, FP64 / `grad16` | 0.039 / 0.036 | 0.31 / 0.29 | 2.51 / 2.32 | 8.49 / 7.83 | 20.1 / 18.6 |
+| **peak GB**, moving, FP64 / `grad16` | 0.074 / 0.071 | 0.59 / 0.57 | 4.71 / 4.52 | 15.9 / 15.3 | 37.7 / 36.2 |
+| **peak GB**, LUNA | | 0.03 | 0.21 | 0.57 | 1.34 |
 
-All three luna-cpp modes are flat from 128³ up. The fixed grid leads LUNA at every size (2.25× at 256³ here, with FMA on in our build and none in LUNA's kernels; the fixed-grid section above states its measured scope). Empty memory cells were too short for the 1 s sampler. A matched FP64 run of the Voronoi modes and a fresh LUNA curve from the same job are pending (job 33198180).
-
-Per face the gap is smaller: a LUNA cell has 3 faces of its own, ours 7.95, so our static hydro runs 1.80 G face fluxes/s at 128³ against LUNA's 2.46 G in FP64, 73 % of its rate. LUNA's default XLA kernel runs 0.48 FP64 at 128³, the 0.47 earlier versions of this table quoted. Moving Sedov 128³ takes 8.68 GPU seconds to 1e4 yr (349 steps, job 32575043; 9.10 before the precision levers, 9.43 on voronoi-cpp abd3d39, job 32540742; 9.72 before the levers of 2026-11-18, job 32525893).
-
-Memory is in bytes per cell and in GB of 10⁹ bytes throughout. Ours is the peak of all the arrays the code allocates during a step; LUNA's is what JAX reports in use at a progress line (LUNA prints it in GiB, converted here), so it is not a peak and the two measure slightly different things.
+Per cell that is 2247 B moving and 1199 B static in FP64, 2155 and 1107 B in `grad16`, the same at every size from 128³; LUNA 80 B at 256³. All luna-cpp modes are flat from 128³ up; LUNA saturates from 192³. The fixed grid runs 1.8 times LUNA's rate at 256³ (with FMA contraction in our build and none in LUNA's kernels; the fixed-grid section above states its measured scope). Per face the Voronoi gap is smaller: a LUNA cell has 3 faces of its own, ours 7.95, so the static hydro runs 1.53 G face fluxes/s at 128³ in FP64 (1.74 in `grad16`) against LUNA's 2.64 G, 58 % (66 %) of its rate. Moving Sedov 128³ takes 8.23 GPU seconds to 1e4 yr in `grad16` (349 steps, job 32906612 on voronoi-cpp 7da61fb; 8.68 on 1741a1a, job 32575043).
 
 ### Against resolution
 
 ![Throughput against resolution](docs/figures/throughput_scaling.png)
 
-The table above as a plot: speed and memory from 32³ to 256³ on one A100. Our three modes saturate the GPU from 128³; below 64³ the fixed cost per step dominates. Data: docs/data/scan_1gpu_33171383.csv; the figure is drawn by `scripts/make_figures.py throughput_scaling`.
+The table above as a plot: FP64 solid, the default `grad16` dashed; peak memory below, the A100's 40 GiB dotted. Below 64³ the fixed cost per step dominates. Drawn by `scripts/make_figures.py throughput_scaling`.
 
 ### Precision options
 
 ![Throughput by precision](docs/figures/throughput_precision.png)
 
-The same sweep for each precision option. The default `grad32` gains 12 % on the static hydro and 8 % on the moving step against double; `grad16` gains a few percent more. None of ours is FP32 throughout, so LUNA's FP32 line is not a like-for-like comparison. `grad32` leaves the error against exact solutions unchanged to four digits on every test checked, and so does `grad16` (28 B/cell less). `single` (float gradients, fluxes and Riemann solve, double geometry) is 10 to 15 % faster than `grad32` with the same Sedov, vortex and 1e-3 sound-wave errors, but a sound wave of amplitude 1e-6 is lost in its rounding; it stays an option (docs/measurements.md).
+Each precision option of the static and the moving step against size, in the same job as the table above, with LUNA FP64 for scale. Against double (FP64):
+
+| gain against double | 32³ | 64³ | 128³ | 192³ | 256³ |
+|---|---|---|---|---|---|
+| static, `grad32` | +6 % | +16 % | +11 % | +11 % | +11 % |
+| static, `grad16` (default) | +8 % | +18 % | +14 % | +14 % | +13 % |
+| static, `single` | +14 % | +33 % | +26 % | +25 % | +25 % |
+| moving, `grad32` | +1 % | +8 % | +10 % | +11 % | +11 % |
+| moving, `grad16` (default) | +3 % | +10 % | +13 % | +13 % | +14 % |
+| moving, `single` | +5 % | +21 % | +24 % | +25 % | +24 % |
+
+None of ours is FP32 throughout. `grad32` leaves the error against exact solutions unchanged to four digits on every test checked, and so does `grad16` (92 B/cell less than double moving, 92 B/cell static). `single` (float gradients, fluxes and Riemann solve, double geometry) is about 10 % faster than `grad16` with the same Sedov, vortex and 1e-3 sound-wave errors, but a sound wave of amplitude 1e-6 is lost in its rounding; it stays an option (docs/measurements.md).
 
 ### 1D, 2D and 3D
 
@@ -376,11 +386,11 @@ CI (`.github/workflows/checks.yml`) runs clang-tidy (ordinary build) and the CPU
 
 ## Limitations
 
-- **Speed.** The moving hydro takes 7.6 ns per cell at 128³, 2.4 times its target of 3.1 ns (faster than the mesh, and LUNA's FP64 rate per face). Today's data flow, with face rows and fluxes stored and read back, has a floor of about 3900 B/cell, 3.1 ns at 80 % of the A100's bandwidth, so the target needs fewer bytes, not only better kernels; the flux kernels use no local memory since 2026-11-18 (HLLC took its upwind state by a reference to one of two arrays, which put both in local memory); the gradient sweep uses none either and is latency-bound at a quarter of the warps active (114 registers); its list walk loads the next entry ahead, 4 % off the sweep phase. Fewer bytes alone do not help at that occupancy: a fused flux and update (2026-11-19, the same bits, since removed) cut those passes' DRAM traffic by 36 % and made the moving step 14 % slower at 128³ and 256³, because the update then ran at the flux code's quarter of the warps ([research_notes/fused_step_2026-11-19.md](research_notes/fused_step_2026-11-19.md)). Every hydro change measured since 2026-11-18 has a row in [docs/tried.md](docs/tried.md).
+- **Speed.** The moving hydro takes 7.1 ns per cell at 128³ (`grad16`, job 33201134), 2.3 times its target of 3.1 ns (faster than the mesh, and LUNA's FP64 rate per face). Today's data flow, with face rows and fluxes stored and read back, has a floor of about 3900 B/cell, 3.1 ns at 80 % of the A100's bandwidth, so the target needs fewer bytes, not only better kernels; the flux kernels use no local memory since 2026-11-18 (HLLC took its upwind state by a reference to one of two arrays, which put both in local memory); the gradient sweep uses none either and is latency-bound at a quarter of the warps active (114 registers); its list walk loads the next entry ahead, 4 % off the sweep phase. Fewer bytes alone do not help at that occupancy: a fused flux and update (2026-11-19, the same bits, since removed) cut those passes' DRAM traffic by 36 % and made the moving step 14 % slower at 128³ and 256³, because the update then ran at the flux code's quarter of the warps ([research_notes/fused_step_2026-11-19.md](research_notes/fused_step_2026-11-19.md)). Every hydro change measured since 2026-11-18 has a row in [docs/tried.md](docs/tried.md).
 - **1D moving mesh:** Woodward-Colella stalls near N = 2¹⁵; nothing removes points where gas leaves through an open wall.
 - **2D and 3D moving mesh on smooth flow:** on a jittered mesh, which the regularisation relaxes, the density carries an error that does not fall with N: about 3e-8 in 2D (jitter 0.4) and 1.5e-6 in 3D (jitter 0.25), the same with or without the grid fix, so not rounding; its cause is open. It is invisible at the usual amplitudes and decides the error of a 1e-3 sound wave in 3D from nx = 96. On a lattice the moving mesh equals static.
 - **Boxes:** periodic only in 3D and 2D; only 1D has walls.
-- **Memory:** a moving 256³ run uses 41.3 of the 42.4 GB of a 40 GB A100 (2366 B/cell); a re-sort (`--every`) does not fit beside it; a static run peaks at 2172 B/cell while the mesh is built and the hydro set up, though its steps need 1135; `--precision=mixed` does not fit a moving 256³ run on a 40 GB A100; a forced rebuild beside a moving 256³ run runs out of memory ([#11](https://github.com/Ulli1991/luna-cpp/issues/11)).
+- **Memory:** a moving 256³ run needs 36.2 of the 42.4 GB of a 40 GB A100 during its steps (2155 B/cell; 37.7 GB, 2247 B/cell in FP64); a re-sort (`--every`) does not fit beside it; a static run peaks at 2034 B/cell while the mesh is built and the hydro set up, though its steps need 1107; `--precision=mixed` does not fit a moving 256³ run on a 40 GB A100; a forced rebuild beside a moving 256³ run runs out of memory ([#11](https://github.com/Ulli1991/luna-cpp/issues/11)).
 - **Bits:** CPU builds can differ from the GPU in the last bits for some modes; A100 runs are identical run to run.
 - **Open bugs:** stuck flips at 256³ ([#8](https://github.com/Ulli1991/luna-cpp/issues/8): still seen, now handled. Moving Sedov 256³ to 1e4 yr sticks now and then: in one of four runs here, one step with 6 stuck entries. Since abd3d39 voronoi-cpp repairs such a step locally on the device, and that run ended with the same bits as the others. Why the repair sticks is not investigated.); NaN from zero-area faces on an exact lattice ([#6](https://github.com/Ulli1991/luna-cpp/issues/6)). Mesh bugs are listed in the [voronoi-cpp README](https://github.com/Ulli1991/voronoi-cpp#limitations-and-open-items).
 
