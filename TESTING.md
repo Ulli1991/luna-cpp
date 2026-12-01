@@ -80,7 +80,7 @@ What is expected:
   digits, and no new stuck steps or rebuilds.
 - Record the move in docs/measurements.md (jobs, both commits, the speed change) and in the README's install paragraph.
 
-The move from the last pin, 1741a1a to 7da61fb (2026-11-23; luna-cpp branch `voronoi-latest`, logs in
+The move from 1741a1a to 7da61fb, the first fetched `main` (2026-11-23; luna-cpp branch `voronoi-latest`, logs in
 `/raven/u/uli/voronoi-cpp-joblogs/latest/`):
 - Builds and tests (jobs 32906593, 32906592): A100 ctest 5 of 5 (`hydro1d_issue30` disabled, as before); CI's host
   steps (gcc 15, OpenMP Kokkos, 2 threads, voronoi-cpp from a local checkout with `-DLUNA_VORONOI_COMMIT=7da61fb`):
@@ -90,10 +90,15 @@ The move from the last pin, 1741a1a to 7da61fb (2026-11-23; luna-cpp branch `vor
   Shu-Osher and Woodward-Colella at N = 1024, static and moving; 2D KH 256², 300 steps, static and moving; the 3D vortex
   64 state, static and moving. Only the device flip counts differ, by a few in 10⁶, as between two runs of one binary.
   The rounding allowance for moving 3D was not needed for this move.
-- Stuck steps and field L1 (job 32906612): [results].
-- Speed (job 32906612): [moving step at 128³ and 256³: G cell updates/s, mesh part in ms, B/cell].
+- Stuck steps and field L1 (job 32906612, two runs per commit, moving Sedov to 1e4 yr): no stuck step, local repair
+  or rebuild at 128³ (349 steps) or 256³ (919 steps); field L1 of rho, v_r and P equal to all printed digits (128³
+  0.06481, 0.02102, 0.01702; 256³ 0.03774, 0.01075, 0.00990). GPU seconds to 1e4 yr 8.73 to 8.23 at 128³, 169.3 to
+  166.0 at 256³.
+- Speed (job 32906612, 40 steps, 1305 MHz): moving step 0.0900 to 0.0948 G cell updates/s at 128³ (+5.4 %) and 0.0984
+  to 0.1001 at 256³ (+1.8 %); mesh part 6.00 to 5.01 ms and 36.9 to 34.4 ms; hydro part unchanged; 2252 to 2155 B/cell
+  (37.8 to 36.2 GB at 256³). Static unchanged: 0.227 and 0.233 G cell updates/s, 1107 B/cell.
 
-Earlier moves of the pin (the same checks, then with `scripts/pin_*.sh`, now `scripts/voronoi_*.sh`): abd3d39 to
+Earlier moves between fixed voronoi-cpp commits (the same checks, then with `scripts/pin_*.sh`, now `scripts/voronoi_*.sh`): abd3d39 to
 1741a1a (2026-11-18), in docs/measurements.md ("voronoi-cpp abd3d39 to 1741a1a"):
 - Builds and tests (jobs 32540741, 32540744): A100 ctest 5 of 5; CI's host steps ctest 5 of 5 with sanitizers off
   and on, lint clean.
@@ -102,7 +107,7 @@ Earlier moves of the pin (the same checks, then with `scripts/pin_*.sh`, now `sc
   and moving. HLL moving (50 steps) differs in Q only. Moving Sedov to 1e4 yr differs in Q at 128³ (x and volume
   equal) and in Q, x and volume at 256³. The field L1 of rho, v_r and P is equal to all printed digits (128³ static
   and moving, 192³ and 256³ moving), and so are the 3D vortex and the sound waves at 1e-3 and 1e-6 (job 32540743).
-- Stuck steps (job 32540742): none in two runs per pin at 128³ and 256³ to 1e4 yr; no rebuild, no local repair.
+- Stuck steps (job 32540742): none in two runs per commit at 128³ and 256³ to 1e4 yr; no rebuild, no local repair.
 - Re-sorting stays off in luna-cpp (`FiniteVolume::no_resort`), although 1741a1a's `voronoi::Layout` re-sorts every
   25 updates by default.
 
@@ -111,7 +116,7 @@ The move before, 6ead543 to abd3d39 (2026-11-18), is in docs/measurements.md ("v
   128³ to 1e4 yr (349 steps); 1D Sod, Shu-Osher and Woodward-Colella at N = 1024, static and moving; 2D KH 256²,
   300 steps, static and moving. Only the device flip counts differ, by a few in 10⁶, as between two runs of one binary
   (the flips follow atomics; the geometry does not).
-- Stuck steps, moving Sedov to 1e4 yr, two runs per pin (job 32520651): none at 128³ (349 steps). At 256³
+- Stuck steps, moving Sedov to 1e4 yr, two runs per commit (job 32520651): none at 128³ (349 steps). At 256³
   (919 steps), one of abd3d39's runs had one step with 6 stuck entries (#8). `Fallback::cheapest` repaired it
   locally (49 cells, no rebuild), and the run's final Q, x and volume equal those of the three runs that did not stick.
   No run rebuilt or took the host finish.

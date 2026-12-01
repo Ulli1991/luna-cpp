@@ -993,7 +993,7 @@ SCAN_1GPU = os.path.join(HERE, "..", "docs", "data", "scan_1gpu_33171383.csv")  
 
 def fig_throughput():
     """Throughput against resolution on one A100 from the 1-GPU scan (job 33171383, luna-cpp main 257cce4 on voronoi-cpp
-    b72df83, Sedov 3D, default precision grad16), with LUNA's curve from the earlier scaling job (LUNA unchanged since)."""
+    7da61fb, fixed grid from branch fixed-grid d5afe44; Sedov 3D, default precision grad16), with LUNA's curve from the earlier scaling job (LUNA unchanged since)."""
     _, luna, memory = scaling_log()
     scan = defaultdict(dict)
     for line in open(SCAN_1GPU).read().split("\n")[1:]:
