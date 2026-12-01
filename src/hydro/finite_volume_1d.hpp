@@ -19,18 +19,20 @@ enum class TimeStep { arepo, luna };
 // The defaults of a 1D run: static, LUNA's rule at 0.8 (reproduces LUNA); moving, AREPO's rule at 0.4 (not 3D's 0.3).
 inline constexpr double courant_static_1d = 0.8, courant_moving_1d = 0.4;
 
-// What makes a moving 1D cell refine or derefine (FiniteVolume<1>::set_adapt). mass, the default on a moving line: a cell splits when
-// its mass exceeds refine_mass times its target mass (its mass at the start) and goes when it falls below derefine_mass times it,
-// as AREPO; length thresholds, if set, act as a safeguard on top. length: only the length thresholds (set_refine, set_derefine). off:
-// neither. research_notes/derefine_1d_2026-11-20.md.
+// What makes a moving 1D cell refine or derefine (FiniteVolume<1>::set_adapt). mass, the default on a moving line: a cell goes when its
+// mass falls below derefine_mass times its target mass (its mass at the start) and, if refine_mass is set, splits when its mass exceeds
+// refine_mass times it, as AREPO; length bounds act on top. length: only the length thresholds (set_refine, set_derefine). off: neither.
+// The default derefines only (refine_mass 0, split_max 0): refinement cost accuracy in rarefactions and produced NaN states on the
+// ladder (research_notes/derefine_1d_2026-11-20.md); refine_mass = 2 and split_max = 2 h turn it on.
 enum class Adapt { off, mass, length };
-inline constexpr double refine_mass_default = 2.0, derefine_mass_default = 0.5;
+inline constexpr double refine_mass_default = 0.0, derefine_mass_default = 0.5, refine_mass_arepo = 2.0;
 // Adapt::mass's size bounds, in initial spacings h: a cell narrower than derefine_length_default goes whatever its mass (the safeguard
-// that fixes #30, where the cells keep their mass); a cell wider than split_max_default splits whatever its mass (keeps rarefactions
-// and open walls resolved); mass splits only cells wider than split_min_default (a light cell next to dense gas would otherwise split
-// every step) and removes only cells narrower than merge_max_default. merge_max must not exceed split_max / 2: the children of a
-// length split are at least half the parent, and if mass could remove them, the two would undo each other every step.
-inline constexpr double derefine_length_default = 0.03, split_min_default = 0.12, merge_max_default = 1.0, split_max_default = 2.0;
+// that fixes #30, where the cells keep their mass); mass removes only cells narrower than merge_max_default. With refinement on: a cell
+// wider than split_max splits whatever its mass (keeps rarefactions and open walls resolved; 0, the default: none), and mass splits only
+// cells wider than split_min_default (a light cell next to dense gas would otherwise split every step). merge_max must not exceed
+// split_max / 2: the children of a length split are at least half the parent, and if mass could remove them, the two would undo each
+// other every step.
+inline constexpr double derefine_length_default = 0.03, split_min_default = 0.12, merge_max_default = 1.0, split_max_default = 0.0;
 
 template <class ExecSpace, class Riemann>
 class FiniteVolume<1, ExecSpace, Riemann, Precision<>> {
@@ -83,13 +85,14 @@ public:
     }
     // Refinement and derefinement (moving only; luna-cpp #30). After each step a cell may lose its generator (derefine(): its two
     // neighbours share its mass, momentum and energy) or get a new one (refine()). Which cells: set_adapt (default Adapt::mass on a
-    // moving line, off on a static one). Mass: below derefine_mass or above refine_mass times the cell's target mass (its mass at the
-    // first step; a split's children inherit the parent's, cells from an inflow wall get their mass at birth; cells with target 0 never
-    // adapt by mass). Mass's size bounds (set_mass_bounds; defaults 0.12 h, 2 h, 0.03 h, h the initial spacing): it splits only
-    // cells wider than split_min and removes only cells narrower than merge_max; and any cell narrower than the safeguard goes
-    // whatever its mass (set_derefine replaces the safeguard). Length (Adapt::length): narrower than min_volume, wider than max_volume
-    // (set_derefine, set_refine; 0: none). The split takes minmod-limited linear profiles (default) or the old cells' means
-    // (set_split(false)). Factors and thresholds need hysteresis: refine_mass >= 4 derefine_mass, max_volume > 4 min_volume.
+    // moving line, off on a static one). Mass: below derefine_mass (0.5) or, if set, above refine_mass (default 0: no refinement)
+    // times the cell's target mass (its mass at the first step; a split's children inherit the parent's, cells from an inflow wall get a
+    // lattice cell's mass at their density; cells with target 0 never adapt by mass). Mass's bounds (set_mass_bounds; h the initial
+    // spacing): removal by mass only of cells narrower than merge_max (1 h); any cell narrower than the safeguard (0.03 h) goes
+    // whatever its mass (set_derefine replaces the safeguard); with refinement, splits by mass only of cells wider than split_min
+    // (0.12 h), and any cell wider than split_max (default 0: none) splits. Length (Adapt::length): narrower than min_volume, wider than
+    // max_volume (set_derefine, set_refine; 0: none). The split takes minmod-limited linear profiles (default) or the old cells' means
+    // (set_split(false)). Hysteresis: refine_mass >= 4 derefine_mass, max_volume > 4 min_volume, merge_max <= split_max / 2.
     void set_adapt(Adapt mode) {
         adapt_ = motion_ == Motion::moving ? mode : Adapt::off;
         targets_ready_ = false;

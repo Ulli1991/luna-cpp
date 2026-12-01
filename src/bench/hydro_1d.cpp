@@ -77,9 +77,10 @@ std::string sci(double x) {
 struct Options {
     int n = 0, order = 1;
     double jitter = 0, courant = 0.8, fixed_dt = 0, inflow_spacing = 1, max_wall = 0;
-    // Refinement and derefinement of a moving line (hydro::Adapt). --amr=mass (default) | length | off. Mass: --refine-mass=2
-    // --derefine-mass=0.5 times each cell's target mass, within --split-min / --merge-max (h); --derefine=f (default 0.03 h) and
-    // --split-max (default 2 h) as length bounds, whatever the mass; --refine=F (F L / N) replaces split-max.
+    // Refinement and derefinement of a moving line (hydro::Adapt). --amr=mass (default) | length | off. Mass: cells below
+    // --derefine-mass=0.5 times their target mass go if narrower than --merge-max (1 h), and any cell narrower than --derefine=f (0.03 h);
+    // refinement is off by default: --refine-mass=2 (split above twice the target, if wider than --split-min 0.12 h) and --split-max=2
+    // (split any cell wider than 2 h; --refine=F replaces it).
     // Given without --amr, --derefine / --refine choose length. --split=linear (default) | constant.
     hydro::Adapt amr = hydro::Adapt::mass;
     double derefine = -1, refine = -1;  // -1: not given (mass keeps its safeguard, length has none)
@@ -264,13 +265,13 @@ int main(int argc, char* argv[]) {
                      " [--dt=luna|arepo|fixed] [--courant=c] [--fixed-dt=dt] [--jitter=s] [--limiter=face|none|minmod|vanleer]"
                      " [--amp=a] [--pad=length] [--steps=max] [--max-wall=s] [--repeats=r] [--phases] [--memory] [--no-regularise] [--unfused] [--smallest]"
                      " [--inflow-spacing=s] [--t-end=t] [--out=file.npy] [--series=name] [--times=t1,t2,...]"
-                     " [--amr=mass|length|off] [--refine-mass=2] [--derefine-mass=0.5] [--split-min=0.12] [--merge-max=1] [--split-max=2] [--derefine=f]"
+                     " [--amr=mass|length|off] [--refine-mass=0] [--derefine-mass=0.5] [--split-min=0.12] [--merge-max=1] [--split-max=0] [--derefine=f]"
                      " [--refine=F] [--split=linear|constant] [--steer=ratio]\n"
-                     "  refinement of a moving line: --amr=mass (default) splits cells above refine-mass times their initial mass if wider than"
-                     " split-min h,\n  removes cells below derefine-mass times it if narrower than merge-max h (at most split-max / 2), any"
-                     " cell narrower than --derefine=f h (default 0.03),\n  and splits any cell wider than split-max h (--refine=F replaces it);"
-                     " --derefine / --refine without --amr: --amr=length\n  (cells narrower than f h go, wider than F h split); --amr=off:"
-                     " neither\n";
+                     "  a moving line, --amr=mass (default): removes cells below derefine-mass times their initial mass if narrower than"
+                     " merge-max h,\n  and any cell narrower than --derefine=f h (default 0.03). Refinement is off unless asked for:"
+                     " --refine-mass=2 splits cells above\n  twice their initial mass if wider than split-min h; --split-max=2 (or"
+                     " --refine=F) splits any cell wider (merge-max <= split-max / 2).\n  --derefine / --refine without --amr: --amr=length"
+                     " (cells narrower than f h go, wider than F h split); --amr=off: neither\n";
         return 1;
     }
     const std::string name = argv[1];

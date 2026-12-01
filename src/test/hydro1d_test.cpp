@@ -573,7 +573,7 @@ int main(int argc, char* argv[]) {
         check.expect(q[0] == q[2], "refinement, Sod: a threshold no cell crosses gives the same bits as off");
         check.expect(q[0] == q[3], "mass, Sod, no length bounds: factors no cell crosses give the same bits as off");
     }
-    // Mass (the default on a moving line). A uniform state moving with the mesh keeps each cell's mass, so the test changes it: one
+    // Mass, refinement on (the default only removes). A uniform state moving with the mesh keeps each cell's mass, so the test changes it: one
     // step sets the targets, then the density goes to 3 times (every cell above twice its target: they split, the children inheriting
     // the target) and then to 1/9 (below half: cells go). Totals kept, the state uniform, the same cells changed in a second run.
     {
@@ -585,6 +585,7 @@ int main(int argc, char* argv[]) {
             FV<> fv(exec, mesh, gas, 1, hydro::Limiter::face_centroid, Motion::moving);
             State W{1.3, 0.7, 0.4};
             set(fv, mesh, [&](double) { return W; }, gas);
+            fv.set_adapt_mass(hydro::refine_mass_arepo, hydro::derefine_mass_default);  // refinement on (off by default)
             fv.step(fv.time_step(0.3, hydro::TimeStep::arepo));  // the targets: the masses before this step
             double drift = 0, worst = 0;
             long long added = 0;
