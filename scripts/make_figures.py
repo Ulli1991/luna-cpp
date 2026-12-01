@@ -988,7 +988,43 @@ def scaling_log():
     return {k: {f: statistics.median(r[f] for r in rows) for f in rows[0]} for k, rows in ours.items()}, luna, memory
 
 
+SCAN_1GPU = os.path.join(HERE, "..", "docs", "data", "scan_1gpu_33171383.csv")  # one A100 per run, job 33171383 (2026-11-30)
+
+
 def fig_throughput():
+    """Throughput against resolution on one A100 from the 1-GPU scan (job 33171383, luna-cpp main 257cce4 on voronoi-cpp
+    b72df83, Sedov 3D, default precision grad16), with LUNA's curve from the earlier scaling job (LUNA unchanged since)."""
+    _, luna, memory = scaling_log()
+    scan = defaultdict(dict)
+    for line in open(SCAN_1GPU).read().split("\n")[1:]:
+        if line:
+            code, side, gps, gb = line.split(",")
+            scan[code][int(side)] = (float(gps), float(gb) if gb else None)
+    sides = sorted(scan["luna-static"])
+    fig, (top, low) = plt.subplots(2, 1, figsize=(WIDTH, FIGSIZE[1] * 1.45), sharex=True, gridspec_kw=dict(height_ratios=(3, 1.25), hspace=0))
+    style = dict(lw=LW, ms=MS)
+    curves = (("luna-grid", "C3", "-", "P", "fixed grid"), ("luna-static", STATIC_C, "-", "s", "static Voronoi mesh"),
+              ("luna-moving", MOVING_C, "-", "D", "moving Voronoi mesh, whole step"))
+    for code, color, ls, marker, label in curves:
+        top.loglog([s ** 3 for s in sides], [scan[code][s][0] for s in sides], color=color, ls=ls, marker=marker, label=label, **style)
+        kept = [s for s in sides if scan[code][s][1]]
+        low.loglog([s ** 3 for s in kept], [scan[code][s][1] for s in kept], color=color, ls=ls, marker=marker, **style)
+    shown = [s for s in sorted(luna) if s >= 32]
+    top.loglog([s ** 3 for s in shown], [statistics.median(luna[s]) / 1e3 for s in shown], color=LUNA_C, marker="o", label="LUNA (MC, Pallas, FP64), median", **style)
+    kept = [s for s in shown if memory[s] >= 10]  # LUNA prints two decimals of a GB
+    low.loglog([s ** 3 for s in kept], [memory[s] / 1e3 for s in kept], color=LUNA_C, marker="o", **style)
+    top.set_ylabel("G cell updates/s")
+    top.set_ylim(0.012, 5)
+    top.legend(loc="lower right", ncol=2, fontsize=LABEL, columnspacing=1.5)
+    low.axhline(42.4, color="0.6", lw=0.8, ls=":")  # the A100's memory
+    low.set_ylabel("peak GB")
+    low.set_xlabel("cells")
+    low.set_xticks([s ** 3 for s in sides], [f"${s}^3$" for s in sides])
+    low.set_ylim(0.1, 80)
+    save(fig, "throughput_scaling")
+
+
+def fig_throughput_old():
     ours, luna, memory = scaling_log()
     sides = sorted(k for k in {k[0] for k in ours} if k >= 32)
     x = [ours[s, "static"]["n"] for s in sides]

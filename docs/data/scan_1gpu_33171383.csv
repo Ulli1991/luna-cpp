@@ -1,0 +1,16 @@
+code,size,gps,gb
+luna-moving,32,0.0239334,
+luna-moving,64,0.0694633,1.311
+luna-moving,128,0.0947887,5.821
+luna-moving,192,0.0972942,16.053
+luna-moving,256,0.0999406,35.999
+luna-static,32,0.119259,
+luna-static,64,0.197174,1.31
+luna-static,128,0.218598,3.685
+luna-static,192,0.219017,8.943
+luna-static,256,0.222509,34.047
+luna-grid,32,0.596769,0.499
+luna-grid,64,1.50255,
+luna-grid,128,1.8984,0.915
+luna-grid,192,1.95538,1.871
+luna-grid,256,1.91275,3.727

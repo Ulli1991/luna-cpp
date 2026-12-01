@@ -314,19 +314,19 @@ A slice through the 3D mesh at 1e4 yr. The moving cells gather in the shell and 
 
 ## Speed
 
-Ours measured on one A100, SM clock 1305 MHz (sampled every second through the job), Sedov 3D, 40 steps, the median step (static: the wall time of a step; moving: its fenced phases). Static: voronoi-cpp abd3d39, jobs 32525301 and 32526178; moving (whole step, hydro part, memory): voronoi-cpp 1741a1a and the default `grad16` with the precision levers, job 32575043 (2026-11-19; the application clock logged, not sampled). LUNA (Sedov 3D, minmod, HLLC, its Pallas kernel, snapshots off) ran on the same GPU type in another job. G cell updates per second, a cell update being one whole step of one cell; jobs and the remaining rows are in [docs/measurements.md](docs/measurements.md).
+Every mode on one A100 40 GB, SM clock 1305 MHz, Sedov 3D, the median of the steady steps; luna-cpp main 257cce4 on voronoi-cpp b72df83, one job for all sizes and modes (33171383, 2026-11-30, node ravg1184). The Voronoi modes run their default precision `grad16` (double, with float gradients stored as FP16); the fixed grid runs FP64 throughout. LUNA (MC, HLLC, its Pallas kernel, FP64) is from the earlier scaling job 31928911 on the same GPU type; LUNA has not changed since. G cell updates per second, a cell update being one whole step of one cell; peak GPU memory in GB of 10⁹ bytes.
 
-| G cell updates/s | 128³ | 256³ |
-|---|---|---|
-| static mesh, HLLC | 0.226 | 0.233 |
-| moving mesh, whole step with the mesh update | 0.091 | 0.099 |
-| moving mesh, the hydro part | 0.143 | 0.146 |
-| LUNA FP64 | 0.82 | 1.04 |
-| LUNA FP32 | 1.46 | 2.35 |
-| GPU memory, ours, moving | 2252 B/cell (4.7 GB) | 2252 B/cell (37.8 GB) |
-| GPU memory, ours, static | 1135 B/cell (2.4 GB) | 1135 B/cell (19.0 GB) |
-| GPU memory, LUNA FP64 | 113 B/cell (0.24 GB) | 80 B/cell (1.34 GB) |
-| GPU memory, LUNA FP32 | | 40 B/cell (0.68 GB) |
+| G cell updates/s | 32³ | 64³ | 128³ | 192³ | 256³ |
+|---|---|---|---|---|---|
+| fixed grid | 0.60 | 1.50 | 1.90 | 1.96 | 1.91 |
+| static Voronoi mesh | 0.119 | 0.197 | 0.219 | 0.219 | 0.223 |
+| moving Voronoi mesh, whole step with the mesh update | 0.024 | 0.069 | 0.095 | 0.097 | 0.100 |
+| LUNA FP64 (job 31928911) | 0.016 | 0.26 | 0.68 | 0.82 | 0.85 |
+| **peak GB**, fixed grid | 0.50 | | 0.92 | 1.87 | 3.73 |
+| **peak GB**, static Voronoi mesh | | 1.31 | 3.69 | 8.94 | 34.0 |
+| **peak GB**, moving Voronoi mesh | | 1.31 | 5.82 | 16.1 | 36.0 |
+
+All three luna-cpp modes are flat from 128³ up. The fixed grid leads LUNA at every size (2.25× at 256³ here, with FMA on in our build and none in LUNA's kernels; the fixed-grid section above states its measured scope). Empty memory cells were too short for the 1 s sampler. A matched FP64 run of the Voronoi modes and a fresh LUNA curve from the same job are pending (job 33198180).
 
 Per face the gap is smaller: a LUNA cell has 3 faces of its own, ours 7.95, so our static hydro runs 1.80 G face fluxes/s at 128³ against LUNA's 2.46 G in FP64, 73 % of its rate. LUNA's default XLA kernel runs 0.48 FP64 at 128³, the 0.47 earlier versions of this table quoted. Moving Sedov 128³ takes 8.68 GPU seconds to 1e4 yr (349 steps, job 32575043; 9.10 before the precision levers, 9.43 on voronoi-cpp abd3d39, job 32540742; 9.72 before the levers of 2026-11-18, job 32525893).
 
@@ -336,7 +336,7 @@ Memory is in bytes per cell and in GB of 10⁹ bytes throughout. Ours is the pea
 
 ![Throughput against resolution](docs/figures/throughput_scaling.png)
 
-Speed and memory from 32³ to 256³. The hydro is flat from 96³ up; below 64³ the fixed cost per step dominates.
+The table above as a plot: speed and memory from 32³ to 256³ on one A100. Our three modes saturate the GPU from 128³; below 64³ the fixed cost per step dominates. Data: docs/data/scan_1gpu_33171383.csv; the figure is drawn by `scripts/make_figures.py throughput_scaling`.
 
 ### Precision options
 
