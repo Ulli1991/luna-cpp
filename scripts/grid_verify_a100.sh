@@ -18,7 +18,8 @@
 set -uo pipefail
 source /etc/profile.d/modules.sh
 FMA="${FMA:?}" EXACT="${EXACT:?}" OUT="${OUT:?}"
-SIDES="${SIDES:-256 384}" ROUNDS="${ROUNDS:-3}" CASES="${CASES:-sedov-minmod sedov-mc sound-mc sedov-floors sedov-reflective}"
+SIDES="${SIDES-256 384}" ROUNDS="${ROUNDS:-3}" CASES="${CASES:-sedov-minmod sedov-mc sound-mc sedov-floors sedov-reflective}"
+AGREE="${AGREE-$CASES}"  # cases checked for agreement at 128^3 (empty: none); SIDES empty: agreement only
 here="${SLURM_SUBMIT_DIR:-.}/scripts"
 py="${LUNA_ENV:-$HOME/jax-env}/bin/python"
 job="${SLURM_JOB_ID:-0}"
@@ -62,7 +63,8 @@ ic_of() {  # case N -> the initial state file (Sedov cases share one)
     echo "$OUT/U0_${p}_$2.npy"
 }
 for side in $SIDES 128; do
-    for c in $CASES; do
+    list=$CASES; [[ $side == 128 ]] && list=$AGREE
+    for c in $list; do
         ic=$(ic_of $c $side)
         read -r -a la <<< "$(luna_args $c)"
         read -r -a oa <<< "$(ours_args $c)"
