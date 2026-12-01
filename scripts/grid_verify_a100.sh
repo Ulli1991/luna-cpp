@@ -13,7 +13,7 @@
 #SBATCH --gres=gpu:a100:1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=18
-#SBATCH --mem=200G
+#SBATCH --mem=120G
 #SBATCH --time=02:30:00
 set -uo pipefail
 source /etc/profile.d/modules.sh
