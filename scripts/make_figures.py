@@ -5,6 +5,7 @@
 Run with LUNA's environment. Data paths are environment variables: VORONOI_RUNS, KH_TABLE, KH_FIELDS, LUNA_REFERENCE_SOLUTIONS,
 LUNA_SEDOV_RUNS, LUNA_CPP_FIGURES (output, default docs/figures).
 """
+import csv
 import glob
 import hashlib
 import importlib.util
@@ -49,9 +50,7 @@ SEDOV = f"{RUNS}/build-limiters/sedov"
 SEDOV_L1 = f"{RUNS}/build-limiters/sedov_l1.json"
 SEDOV_LADDER = f"{RUNS}/build-metric"
 SEDOV_256 = os.environ.get("LUNA_SEDOV_RUNS", f"{RUNS}/sedov_256")  # moving, static, LUNA at 256^3, snapshots every 1000 yr
-PRECISION = f"{RUNS}/build-roofline/logs/ladder-31953468.out"  # scripts/profile_a100.sh ladder on branch roofline, e90a913, 1305 MHz
 DIMS = f"{RUNS}/build-roofline/logs"  # scripts/dims_a100.sh
-SCALING = f"{RUNS}/build-roofline/logs/roof-31928911.out"  # scripts/roofline_a100.sh on branch roofline, job 31928911
 
 LAD_RUNS = os.environ.get("LADDER_RUNS", f"{RUNS}/build-1dtests/runs")      # scripts/ladder_1d_a100.sh
 LADDER = os.environ.get("LADDER_JSON", f"{RUNS}/build-1dtests/report/ladder_1d.json")
@@ -964,55 +963,40 @@ def fig_sedov_mesh():
     save(fig, "sedov3d_mesh")
 
 
-def scaling_log():
-    """Medians by side of the scaling job: ours {(side, mesh): dict}, LUNA {side: throughput of each round, peak MB}."""
-    ours, luna = defaultdict(list), defaultdict(list)
-    memory = {}
-    for block in re.split(r"^== ", open(SCALING).read(), flags=re.M)[1:]:
-        head = block.split("\n")[0].split()
-        if head[0] == "ours":
-            mesh = "static" if head[2] == "static" else head[3].split("=")[1]
-            row = lambda start: next(text for text in block.split("\n") if text.startswith(start))  # noqa: E731
-            speed = dict(re.findall(r"(\w+)=([\d.e+-]+)", row("throughput")))
-            phase = dict(re.findall(r"(\w+)=([\d.e+-]+)", row("phases")))
-            n = int(re.search(r"mesh: n=(\d+)", block)[1])
-            mem = re.search(r"peak_MB=([\d.]+).*gpu_used_MB=([\d.]+)", row("memory: phase=steps"))
-            ours[int(head[1]), mesh].append(dict(n=n, faces=int(re.search(r"faces=(\d+)", block)[1]), hydro=float(speed["hydro"]), step=float(speed["step"]),
-                                                 mesh=n / (float(phase["mesh"]) + float(phase["cells"]) + float(phase["drift"]) or 1) * 1e-3 if mesh != "static" else 0,
-                                                 views_MB=float(mem[1]), gpu_MB=float(mem[2])))
-        elif head[0] == "luna":
-            perf = [float(x) for x in re.findall(r"perf = ([\d.]+) Mcells", block)]
-            if perf:
-                luna[int(head[1])].append(statistics.median(perf))
-                memory[int(head[1])] = 1e3 * LUNA_GIB * float(re.findall(r"mem = ([\d.]+) GB", block)[-1])
-    return {k: {f: statistics.median(r[f] for r in rows) for f in rows[0]} for k, rows in ours.items()}, luna, memory
+SCAN_1GPU = os.path.join(HERE, "..", "docs", "data", "scan_1gpu_33201632.csv")  # one A100, docs/measurements.md ("1-GPU scan")
 
 
-SCAN_1GPU = os.path.join(HERE, "..", "docs", "data", "scan_1gpu_33171383.csv")  # one A100 per run, job 33171383 (2026-11-30)
+def scan_1gpu():
+    """The 1-GPU scan: {(mode, precision): {side: (G cell updates/s or None, peak GB or None)}}, from docs/data."""
+    scan = defaultdict(dict)
+    for row in csv.DictReader(open(SCAN_1GPU)):
+        scan[row["mode"], row["precision"]][int(row["size"])] = (float(row["gps"]) if row["gps"] else None,
+                                                                  float(row["gb"]) if row["gb"] else None)
+    return scan
+
+
+def scan_curve(ax, scan, key, field, **style):
+    have = sorted(s for s, v in scan.get(key, {}).items() if v[field] is not None)
+    if have:
+        ax.loglog([s ** 3 for s in have], [scan[key][s][field] for s in have], **style)
+    return have
 
 
 def fig_throughput():
-    """Throughput against resolution on one A100 from the 1-GPU scan (job 33171383, luna-cpp main 257cce4 on voronoi-cpp
-    b72df83, Sedov 3D, default precision grad16), with LUNA's curve from the earlier scaling job (LUNA unchanged since)."""
-    _, luna, memory = scaling_log()
-    scan = defaultdict(dict)
-    for line in open(SCAN_1GPU).read().split("\n")[1:]:
-        if line:
-            code, side, gps, gb = line.split(",")
-            scan[code][int(side)] = (float(gps), float(gb) if gb else None)
-    sides = sorted(scan["luna-static"])
+    """Throughput and peak memory against resolution on one A100: luna-cpp's fixed grid, static and moving Voronoi meshes
+    (FP64 solid, the default grad16 dashed) and LUNA (Pallas, FP64), from the 1-GPU scan."""
+    scan = scan_1gpu()
+    sides = sorted({s for v in scan.values() for s in v})
     fig, (top, low) = plt.subplots(2, 1, figsize=(WIDTH, FIGSIZE[1] * 1.45), sharex=True, gridspec_kw=dict(height_ratios=(3, 1.25), hspace=0))
-    style = dict(lw=LW, ms=MS)
-    curves = (("luna-grid", "C3", "-", "P", "fixed grid"), ("luna-static", STATIC_C, "-", "s", "static Voronoi mesh"),
-              ("luna-moving", MOVING_C, "-", "D", "moving Voronoi mesh, whole step"))
-    for code, color, ls, marker, label in curves:
-        top.loglog([s ** 3 for s in sides], [scan[code][s][0] for s in sides], color=color, ls=ls, marker=marker, label=label, **style)
-        kept = [s for s in sides if scan[code][s][1]]
-        low.loglog([s ** 3 for s in kept], [scan[code][s][1] for s in kept], color=color, ls=ls, marker=marker, **style)
-    shown = [s for s in sorted(luna) if s >= 32]
-    top.loglog([s ** 3 for s in shown], [statistics.median(luna[s]) / 1e3 for s in shown], color=LUNA_C, marker="o", label="LUNA (MC, Pallas, FP64), median", **style)
-    kept = [s for s in shown if memory[s] >= 10]  # LUNA prints two decimals of a GB
-    low.loglog([s ** 3 for s in kept], [memory[s] / 1e3 for s in kept], color=LUNA_C, marker="o", **style)
+    curves = ((("grid", "FP64"), "C3", "-", "P", "fixed grid (FP64)"), (("luna", "FP64"), LUNA_C, "-", "o", "LUNA (Pallas, FP64)"),
+              (("static", "double"), STATIC_C, "-", "s", "static Voronoi mesh (FP64)"),
+              (("static", "grad16"), STATIC_C, "--", "s", "static, default grad16"),
+              (("moving", "double"), MOVING_C, "-", "D", "moving Voronoi mesh, whole step (FP64)"),
+              (("moving", "grad16"), MOVING_C, "--", "D", "moving, default grad16"))
+    for key, color, ls, marker, label in curves:
+        style = dict(color=color, ls=ls, marker=marker, lw=LW, ms=MS)
+        scan_curve(top, scan, key, 0, label=label, **style)
+        scan_curve(low, scan, key, 1, **style)
     top.set_ylabel("G cell updates/s")
     top.set_ylim(0.012, 5)
     top.legend(loc="lower right", ncol=2, fontsize=LABEL, columnspacing=1.5)
@@ -1020,98 +1004,36 @@ def fig_throughput():
     low.set_ylabel("peak GB")
     low.set_xlabel("cells")
     low.set_xticks([s ** 3 for s in sides], [f"${s}^3$" for s in sides])
-    low.set_ylim(0.1, 80)
+    low.minorticks_off()
+    low.set_ylim(0.02, 80)
     save(fig, "throughput_scaling")
-
-
-def fig_throughput_old():
-    ours, luna, memory = scaling_log()
-    sides = sorted(k for k in {k[0] for k in ours} if k >= 32)
-    x = [ours[s, "static"]["n"] for s in sides]
-    fig, (top, low) = plt.subplots(2, 1, figsize=(WIDTH, FIGSIZE[1] * 1.45), sharex=True, gridspec_kw=dict(height_ratios=(3, 1.25), hspace=0))
-    style = dict(lw=LW, ms=MS)
-    curves = (("static", "hydro", STATIC_C, "-", "s", "hydro, static"), ("two-pass", "hydro", MOVING_C, ":", "^", "hydro, moving"),
-              ("two-pass", "mesh", "0.5", "-", "v", "mesh only"), ("one-pass", "step", MOVING_C, "--", "o", "whole moving step, one flux (removed)"),
-              ("two-pass", "step", MOVING_C, "-", "D", "whole moving step"))
-    for mesh, field, color, ls, marker, label in curves:
-        top.loglog(x, [ours[s, mesh][field] / 1e3 for s in sides], color=color, ls=ls, marker=marker, label=label, **style)
-    shown = [s for s in sorted(luna) if s >= 32]
-    top.loglog([s ** 3 for s in shown], [statistics.median(luna[s]) / 1e3 for s in shown], color=LUNA_C, marker="o", label="LUNA (MC, Pallas), median", **style)
-    top.set_ylabel("G cell updates/s")
-    top.set_ylim(top=3)
-    corner(top, f"1 cell update = {ours[256, 'static']['faces'] / ours[256, 'static']['n']:.2f} face updates", 0.97, 0.95, "right")
-    # From the DRAM bytes per cell by size (research note of branch roofline): all in L2 at 24^3, all in DRAM at 48^3.
-    for ax in (top, low):
-        ax.axvspan(24 ** 3, 48 ** 3, color="0.90", lw=0, zorder=0)
-    TEXTS.append(top.text(32 ** 3, 1.1, "L2 to DRAM", ha="center", fontsize=LABEL))
-    top.legend(loc="lower right", ncol=2, fontsize=LABEL, columnspacing=1.5)
-    low.loglog(x, [ours[s, "two-pass"]["gpu_MB"] / 1e3 for s in sides], color=MOVING_C, marker="D", label="ours, moving, GPU in use", **style)
-    low.loglog(x, [ours[s, "two-pass"]["views_MB"] / 1e3 for s in sides], color=MOVING_C, ls="--", marker="D", mfc="white", label="ours, Kokkos views", **style)
-    kept = [s for s in shown if memory[s] >= 10]  # LUNA prints two decimals of a GB
-    low.loglog([s ** 3 for s in kept], [memory[s] / 1e3 for s in kept], color=LUNA_C, marker="o", label="LUNA, in use", **style)
-    low.axhline(42.4, color="0.6", lw=0.8, ls=":")  # the A100's memory
-    low.set_ylabel("peak GB")
-    low.set_xlabel("cells")
-    low.set_xticks([s ** 3 for s in sides], [f"${s}^3$" for s in sides])
-    low.set_ylim(0.004, 40000)
-    low.legend(loc="upper left", ncol=3, fontsize=LABEL, columnspacing=1.5)
-    save(fig, "throughput_scaling")
-
-
-def precision_log():
-    """The ladder of scripts/profile_a100.sh (branch roofline): ours {(side, mesh, preset): rates and GB}, what did not fit, LUNA {(side, FP): throughput of each round}, its peak GB."""
-    ours, failed, luna, memory = {}, [], defaultdict(list), {}
-    for block in re.split(r"^== ", open(PRECISION).read(), flags=re.M)[1:]:
-        head = block.split("\n")[0].split()
-        if head[0] == "luna":
-            perf = [float(x) for x in re.findall(r"perf = ([\d.]+) Mcells", block)]
-            if perf:
-                key = int(head[1]), "FP64" if head[2] == "x64=1" else "FP32"
-                luna[key].append(statistics.median(perf) * 1e-3)
-                memory[key] = LUNA_GIB * float(re.findall(r"mem = ([\d.]+) GB", block)[-1])
-        elif head[0] == "ours":
-            side, mesh, preset = int(head[1]), head[2], head[3].split("=")[1]
-            speed = re.search(r"^throughput_M_per_s: (.*)$", block, re.M)
-            if not speed:
-                failed.append((side, mesh, preset))
-                continue
-            rates = dict(re.findall(r"(\w+)=([\d.e+-]+)", speed[1]))
-            mem = re.search(r"^memory: phase=steps.*?gpu_used_MB=([\d.]+)", block, re.M)
-            ours[side, mesh, preset] = dict(hydro=float(rates["hydro"]) * 1e-3, step=float(rates["step"]) * 1e-3, GB=float(mem[1]) * 1e-3)
-    return ours, failed, luna, memory
 
 
 def fig_throughput_precision():
-    ours, failed, luna, memory = precision_log()
-    # Job 31953468 predates grad32 as the default: its `default` is double throughout.
-    presets = (("default", "double", "k", "-", "o"), ("grad32", "grad32", "C1", "-", "s"), ("grad16", "grad16", "C2", "--", "^"), ("mixed", "mixed", "C4", "-.", "v"))
-    sides = sorted({k[0] for k in ours})
-    cells = [s ** 3 for s in sides]
+    """Each precision option of the static and the moving step on one A100, with LUNA FP64, from the 1-GPU scan."""
+    scan = scan_1gpu()
+    sides = sorted({s for v in scan.values() for s in v})
+    presets = (("double", "double (FP64)", "k", "-", "o"), ("grad32", "grad32", "C1", "-", "s"),
+               ("grad16", "grad16 (default)", "C2", "--", "^"), ("single", "single", "C4", "-.", "v"))
     fig, axes = plt.subplots(2, 2, figsize=(WIDTH, FIGSIZE[1] * 1.45), sharex=True, sharey="row", gridspec_kw=dict(height_ratios=(3, 1.25), hspace=0, wspace=0))
-    style = dict(lw=LW, ms=MS)
-    for column, (mesh, field, title) in enumerate((("static", "hydro", "hydro, static"), ("two", "step", "whole moving step"))):
+    for column, (mode, title) in enumerate((("static", "static mesh"), ("moving", "whole moving step"))):
         top, low = axes[0, column], axes[1, column]
         for preset, label, color, ls, marker in presets:
-            have = [s for s in sides if (s, mesh, preset) in ours]
-            top.loglog([s ** 3 for s in have], [ours[s, mesh, preset][field] for s in have], color=color, ls=ls, marker=marker, label=label, **style)
-            low.loglog([s ** 3 for s in have], [ours[s, mesh, preset]["GB"] for s in have], color=color, ls=ls, marker=marker, **style)
-        for fp, ls in (("FP64", "-"), ("FP32", "--")):
-            have = [s for s in sides if (s, fp) in luna]
-            top.loglog([s ** 3 for s in have], [statistics.median(luna[s, fp]) for s in have], color=LUNA_C, ls=ls, marker="x", label=f"LUNA {fp}", **style)
-            kept = [s for s in have if memory[s, fp] >= 0.01]  # LUNA prints two decimals of a GB
-            low.loglog([s ** 3 for s in kept], [memory[s, fp] for s in kept], color=LUNA_C, ls=ls, marker="x", **style)
+            style = dict(color=color, ls=ls, marker=marker, lw=LW, ms=MS)
+            scan_curve(top, scan, (mode, preset), 0, label=label, **style)
+            scan_curve(low, scan, (mode, preset), 1, **style)
+        style = dict(color=LUNA_C, marker="x", lw=LW, ms=MS)
+        scan_curve(top, scan, ("luna", "FP64"), 0, label="LUNA FP64", **style)
+        scan_curve(low, scan, ("luna", "FP64"), 1, **style)
         low.axhline(42.4, color="0.6", lw=0.8, ls=":")  # the A100's memory
         corner(top, title, 0.03, 0.95)
         low.set_xlabel("cells")
-        low.set_xticks(cells, [f"${s}^3$" for s in sides])
+        low.set_xticks([s ** 3 for s in sides], [f"${s}^3$" for s in sides])
         low.minorticks_off()
-    for side, mesh, preset in failed:
-        if mesh == "two":
-            TEXTS.append(axes[1, 1].text(side ** 3, 0.02, f"{preset}: does not fit at ${side}^3$", ha="right", va="bottom", fontsize=LABEL))
-    axes[0, 0].set_ylim(0.006, 3)
-    axes[1, 0].set_ylim(0.005, 200)
+    axes[0, 0].set_ylim(0.012, 3)
+    axes[1, 0].set_ylim(0.02, 80)
     axes[0, 0].set_ylabel("G cell updates/s")
-    axes[1, 0].set_ylabel("GPU GB")
+    axes[1, 0].set_ylabel("peak GB")
     axes[0, 0].legend(loc="lower right", ncol=2, fontsize=LABEL, columnspacing=1.2)
     save(fig, "throughput_precision")
 
