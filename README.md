@@ -321,12 +321,12 @@ Every mode on one A100 40 GB, SM clock 1305 MHz, Sedov 3D, the median of the ste
 | fixed grid | 0.60 | 1.50 | 1.90 | 1.96 | 1.91 |
 | static Voronoi mesh | 0.119 | 0.197 | 0.219 | 0.219 | 0.223 |
 | moving Voronoi mesh, whole step with the mesh update | 0.024 | 0.069 | 0.095 | 0.097 | 0.100 |
-| LUNA FP64 (job 31928911) | 0.016 | 0.26 | 0.68 | 0.82 | 0.85 |
+| *reference only, not matched:* LUNA FP64, another job (31928911) | 0.016 | 0.26 | 0.68 | 0.82 | 0.85 |
 | **peak GB**, fixed grid | 0.50 | | 0.92 | 1.87 | 3.73 |
 | **peak GB**, static Voronoi mesh | | 1.31 | 3.69 | 8.94 | 34.0 |
 | **peak GB**, moving Voronoi mesh | | 1.31 | 5.82 | 16.1 | 36.0 |
 
-All three luna-cpp modes are flat from 128³ up. The fixed grid leads LUNA at every size (2.25× at 256³ here, with FMA on in our build and none in LUNA's kernels; the fixed-grid section above states its measured scope). Empty memory cells were too short for the 1 s sampler. A matched FP64 run of the Voronoi modes and a fresh LUNA curve from the same job are pending (job 33198180).
+All three luna-cpp modes are flat from 128³ up. Empty memory cells were too short for the 1 s sampler. A matched FP64 run of the Voronoi modes and a fresh LUNA curve from the same job are pending (job 33198180).
 
 Per face the gap is smaller: a LUNA cell has 3 faces of its own, ours 7.95, so our static hydro runs 1.80 G face fluxes/s at 128³ against LUNA's 2.46 G in FP64, 73 % of its rate. LUNA's default XLA kernel runs 0.48 FP64 at 128³, the 0.47 earlier versions of this table quoted. Moving Sedov 128³ takes 8.68 GPU seconds to 1e4 yr (349 steps, job 32575043; 9.10 before the precision levers, 9.43 on voronoi-cpp abd3d39, job 32540742; 9.72 before the levers of 2026-11-18, job 32525893).
 
