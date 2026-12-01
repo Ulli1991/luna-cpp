@@ -101,12 +101,24 @@ sbatch -o <logs>/hydro-%j.out scripts/hydro_a100.sh build-cuda <out> <mode>
 
   A predictor kernel and a faces kernel run the step; the faces kernel also leaves the next time step. `--split=0` runs the whole step in one kernel. Both come as a hand-written CUDA kernel (`grid_cuda.hpp`) and as a Kokkos kernel with the same numbering; the Kokkos kernel also runs on the CPU. Without FMA contraction (`-DLUNA_BIT_EXACT=ON`) a step gives LUNA's bits. The design and plan are in `research_notes/fixed_grid_2026-11-19.md`.
 
-  **Speed so far** (Sedov 3D, FP64, the same node and job as LUNA):
-  - The CUDA kernels reach 1.61–1.78 G cell updates/s at 128³–384³ with minmod (1.56–1.68 with MC).
-  - The Kokkos kernels reach 0.73–0.78.
-  - LUNA reaches 0.76–1.14 G with minmod (0.68–1.03 with MC).
+  **Speed so far.** What was measured, and what was not yet:
+  - **The setting:** Sedov 3D only, FP64, HLLC, zero-gradient boundaries, no floors, from LUNA's own initial bits. One A100 node (ravg1002, SM clock 1305 MHz), in the same jobs as LUNA's production Pallas step, with medians of alternating rounds (jobs 32908516/17).
+  - **Our build:** the default one, with FMA contraction. LUNA's Triton kernels contract no FMAs, so the two do not execute the same instructions; the bit-exact build (`-DLUNA_BIT_EXACT=ON`) has not been timed against LUNA yet.
+  - **The CUDA kernels**, instantiated for the run's limiter and boundary:
+    - 256³: 1.91 G cell updates/s with minmod, 1.73 with MC;
+    - 384³: 1.74 G with minmod, 1.65 with MC.
+  - **LUNA on the same runs:** 1.09–1.14 G with minmod, 0.98–1.03 with MC.
+  - **The Kokkos kernels:** 0.73–0.78 G (not specialised).
+  - **Kernel time alone** (nsys sums, 256³, minmod): 0.53 against LUNA's 0.88 ns/cell.
 
-  So the CUDA step is 1.4–1.6 times LUNA's at 256³ and 384³, on whole steps and on kernel time alone (0.57 against 0.88 ns/cell at 256³). The step is split as LUNA's: a predictor kernel stores each cell's half-step state, then a faces kernel computes the fluxes and the update, in blocks of 128 threads. The CUDA kernels are instantiated for the run's limiter and boundary. Every lever is in `docs/tried.md`.
+  Not yet measured:
+  - other nodes;
+  - the run-time kernels (floors, first-order faces);
+  - other boundaries;
+  - smooth problems;
+  - LUNA in FP32.
+
+  The step is split as LUNA's: a predictor kernel stores each cell's half-step state, then a faces kernel in blocks of 128 threads computes the fluxes and the update. Every lever is in `docs/tried.md`.
 - **Stuck mesh steps.** When the mesh's device repair leaves stuck entries, voronoi-cpp's default `Fallback::cheapest` clips the cells around them again on the device and stitches them in (local repair) up to n / 64 stuck entries, and rebuilds the mesh past that or when the local repair does not finish. Before abd3d39 a few stuck entries went to a host finish and more to a rebuild. `hydro_sedov` prints `stuck_steps`, `local_repairs`, `local_cells` and `rebuilds` in its `mesh_updates` line. Moving Sedov to 1e4 yr, two runs per pin: nothing stuck at 128³; at 256³ (919 steps) one run on abd3d39 had one step with 6 stuck entries, repaired locally (49 cells, no rebuild), and ended with the same bits as the runs that did not stick. Which step sticks follows the order of the device flips' atomics, so it changes from run to run.
 - **Static meshes keep only what a step reads.** After its set-up the hydro holds the mesh arrays a static step reads (face sides, face geometry, cell lists, cell volumes and centroids, positions) and scratch of its own (`FiniteVolume::release_mesh`), and `hydro_sedov` destroys the mesh with its tetrahedra, circumcentres, repair state, rings and face numbering: 1135 instead of 2366 B/cell during the steps, the same bits and speed; `--keep-mesh` keeps the whole mesh. The peak of the run is still the mesh build and set-up, 2172 B/cell (2106 before voronoi-cpp 1741a1a).
 - **Mesh memory layout** (voronoi-cpp's `voronoi::Layout`, [#34](https://github.com/Ulli1991/voronoi-cpp/issues/34)). In 3D the cells' face lists carry the owner bit, so the hydro reads a face's side from the list; a static mesh also numbers its faces by owner (+135 B/cell). A moving mesh does not, because renumbering every step costs the mesh more than it saves the hydro ([#53](https://github.com/Ulli1991/voronoi-cpp/issues/53)). Same bits as without; `--plain-faces` turns both off. `--every=k` re-sorts the cells along `--curve` every k steps; the hydro carries its cell arrays across (`FiniteVolume::follow_resort`), and the run's bits change with the order. Re-sorting is off unless asked for (`FiniteVolume::no_resort`), although voronoi-cpp's own default is every 25 updates: in whole Sedov runs a re-sort makes the hydro 6 to 8 % faster but itself costs about one step, and at 256³ moving it runs out of memory (research note `moving_structure_2026-11-18.md`, branch `moving-structure`).

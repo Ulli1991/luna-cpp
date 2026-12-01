@@ -16,11 +16,11 @@ source_args="-DLUNA_VORONOI_SOURCE=${VORONOI:?VORONOI: a local voronoi-cpp check
 builds="${BUILD:-$repo}"
 p="${OUT:-$builds/voronoi-proof}"; mkdir -p "$p"
 cd $repo && git log --oneline -1
-for san in OFF ON; do
+for san in ${SANS:-OFF ON}; do
     b=$builds/build-ci-$san
     cmake -S . -B $b -DCMAKE_BUILD_TYPE=Release -DKokkos_DIR=/u/uli/kokkos-gcc15/lib64/cmake/Kokkos -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DVORONOI_SANITIZERS=$san $source_args > $p/ci-$san.cfg.log 2>&1
     echo "configure $san exit $?: $(cat $b/luna_build_info.txt)"
-    cmake --build $b --parallel 18 > $p/ci-$san.build.log 2>&1; echo "build $san exit $?"; grep -E "warning|error" $p/ci-$san.build.log | grep -v "voronoi-cpp" | head -5
+    cmake --build $b --parallel ${SLURM_CPUS_PER_TASK:-18} > $p/ci-$san.build.log 2>&1; echo "build $san exit $?"; grep -E "warning|error" $p/ci-$san.build.log | grep -v "voronoi-cpp" | head -5
     if [[ $san == OFF ]]; then (module load clang/18; bash scripts/lint_cpp.sh $b > $p/ci-$san.lint.log 2>&1; echo "lint exit $?"; grep -E "warning:|error:" $p/ci-$san.lint.log | grep -v "non-user" | head -10); fi
     ctest --test-dir $b --output-on-failure --parallel 2 > $p/ci-$san.ctest.log 2>&1; echo "ctest $san exit $?"; tail -n 3 $p/ci-$san.ctest.log
     grep -m1 "^build:" $b/Testing/Temporary/LastTest.log

@@ -156,3 +156,14 @@ other codes. LUNA runs with its positivity floors on (`FLOOR=1`, `luna_1d_run.py
 after t = 0.32 at N = 4096 and 32768. The moving mesh cannot run the tube (#14, #29): `super-tube-v2-m0`, the tube without stage M's
 stream, stands in for it; it stalls in stage L at t = 0.81 (N = 4096) and 0.65 (N = 32768), #30. Results:
 research_notes/super_tube_v2_2026-11-18.md.
+
+## The fixed grid against LUNA
+
+- **Bits.** `grid_test` in a `-DLUNA_BIT_EXACT=ON` build equals LUNA's own steps bit for bit on its 25 stored cases.
+- **Larger cases.** Given the case directories of luna-reference-solutions `luna/grid_bits` as its argument, it does the same on 1D
+  4096, 2D 128x192 and 3D 32x48x64, at 1, 10 and 100 steps.
+- **Making the cases.** `scripts/luna_grid_bits.py` makes them; it runs in LUNA's environment on a GPU node.
+- **The merge proof.** `scripts/grid_merge_proof_a100.sh` runs the standard bits of `voronoi_bits_a100.sh` against main, then both
+  `grid_test` builds.
+- **Speed.** `scripts/grid_compare_a100.sh` times CUDA, Kokkos and LUNA in one job, in alternating rounds from LUNA's initial bits:
+  whole steps and nsys kernel sums. Results are in research_notes/fixed_grid_2026-11-19.md.
