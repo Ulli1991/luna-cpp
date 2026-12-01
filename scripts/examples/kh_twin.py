@@ -54,6 +54,37 @@ def truth(seed=0):
     return p * 0.01 * DV / np.sqrt(np.sum(p ** 2) / 2)
 
 
+def fd_scan(binary, work, n, steps, dt, moving, jitter, vx, B, V0, u_obs, r, out):
+    """dL/dp at a cold start by the adjoint with the point velocities' derivative (dw) and with their grid steps held (dw = 0),
+    against central differences of h = 1e-2 .. 1e-8: which derivative the loss follows at which scale."""
+    def loss(p, rr):
+        Q = rr.forward(U0_of(p, vx, B))["Q"]
+        d = Q[:, 1:3] / Q[:, :1] - u_obs
+        Qbar = np.zeros_like(Q)
+        Qbar[:, 1:3] = V0[:, None] * d / Q[:, :1]
+        Qbar[:, 0] = -V0 * np.sum(d * Q[:, 1:3], axis=1) / Q[:, 0] ** 2
+        return 0.5 * np.sum(V0[:, None] * d ** 2), Qbar
+
+    p0 = np.random.default_rng(0).normal(0, 0.01, 10)
+    held = Rollout(binary, 2, n, steps, dt, work, moving=moving, tag="khsf", jitter=jitter, steps_fixed=True)
+    grads = {}
+    for name, rr in (("dw", r), ("held", held)):
+        _, Qbar = loss(p0, rr)
+        U0bar, _ = rr.adjoint(Qbar)
+        grads[name] = p_bar(U0bar, p0, B)
+    held.close()
+    hs = np.array([1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8])
+    res = {}
+    for h in hs:
+        g = np.array([(loss(p0 + h * e, r)[0] - loss(p0 - h * e, r)[0]) / (2 * h) for e in np.eye(10)])
+        res[h] = g
+        print(f"  h {h:.0e}: ||g_FD - g_dw|| / ||g_dw|| {np.linalg.norm(g - grads['dw']) / np.linalg.norm(grads['dw']):.2e}, "
+              f"||g_FD - g_held|| / ||g_held|| {np.linalg.norm(g - grads['held']) / np.linalg.norm(grads['held']):.2e}", flush=True)
+    print(f"  ||g_dw - g_held|| / ||g_dw|| = {np.linalg.norm(grads['dw'] - grads['held']) / np.linalg.norm(grads['dw']):.2e}")
+    np.savez(out, hs=hs, g_fd=np.array([res[h] for h in hs]), g_dw=grads["dw"], g_held=grads["held"], p0=p0, n=n, steps=steps, dt=dt)
+    r.close()
+
+
 def main(argv):
     binary, out, work = argv[1:4]
     opts = dict(a[2:].split("=", 1) if "=" in a else (a[2:], "1") for a in argv[4:])
@@ -70,15 +101,20 @@ def main(argv):
     dt_rule = probe.cfl(U0_of(ps, vx, B))
     probe.close()
     dt_c = 0.4 / n / (np.sqrt(GAMMA * P0) + 0.5 * DV + 0.05)
-    steps = int(np.ceil(T / min(0.9 * dt_rule, dt_c)))  # 0.9: the rule's dt drifts below its value at t = 0 as the layer rolls
+    # dtfac: the rule's dt drifts below its value at t = 0 as the layer rolls (more on the moving mesh)
+    dtfac = float(opts.get("dtfac", 0.7 if moving else 0.9))
+    steps = int(np.ceil(T / min(dtfac * dt_rule, dt_c)))
     dt = T / steps
     print(f"{'moving' if moving else 'static'} {n}^2: T = {T}, dt = {dt:.4e} ({steps} steps; rule's dt {dt_rule:.4e}, Courant 0.4 {dt_c:.4e})")
-    r = Rollout(binary, 2, n, steps, dt, work, moving=moving, tag="kh", jitter=jitter)
+    r = Rollout(binary, 2, n, steps, dt, work, moving=moving, tag="kh", jitter=jitter, steps_fixed="steps-fixed" in opts)
     V0 = vol0  # each cell's initial volume (1 / n^2 on the lattice)
     fin = r.forward(U0_of(ps, vx, B))
     u_obs = fin["Q"][:, 1:3] / fin["Q"][:, :1]
     rho_true = fin["Q"][:, 0] / fin["vol"]
     print(f"truth: forward {fin['ms']:.0f} ms, CFL violations {fin['violations']}")
+    if "fd-scan" in opts:
+        fd_scan(binary, work, n, steps, dt, moving, jitter, vx, B, V0, u_obs, r, out)
+        return
 
     def loss_bars(Q):
         u = Q[:, 1:3] / Q[:, :1]

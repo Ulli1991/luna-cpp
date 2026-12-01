@@ -11,7 +11,7 @@ import numpy as np
 
 class Rollout:
     def __init__(self, binary, dim, n, steps, dt, workdir, moving=False, gamma=5.0 / 3.0, courant=0.3, tag="r",
-                 jitter=0.0):
+                 jitter=0.0, steps_fixed=False):
         self.dim, self.n, self.steps, self.dt, self.moving = dim, n, steps, dt, moving
         self.V = dim + 2
         self.N = n ** dim
@@ -21,6 +21,8 @@ class Rollout:
                  f"--jitter={jitter!r}"]
         if moving:
             flags.append("--moving")
+        if steps_fixed:
+            flags.append("--steps-fixed")
         self.p = subprocess.Popen([binary, *flags], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
 
     def ask(self, line):

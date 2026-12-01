@@ -19,8 +19,9 @@
 #include <vector>
 
 // What --help prints.
-static const char usage[] = R"(Usage: rollout --dim=2|3 --n=<cells a side> --steps=<k> --dt=<dt> [--gamma=5/3] [--moving] [--courant=0.3] [--jitter=0]
+static const char usage[] = R"(Usage: rollout --dim=2|3 --n=<cells a side> --steps=<k> --dt=<dt> [--gamma=5/3] [--moving] [--courant=0.3] [--jitter=0] [--steps-fixed]
   jitter: the lattice's points moved by up to +- jitter of a cell (seeded); the moving mesh needs > 0 (degenerate vertices otherwise).
+  steps-fixed: the moving derivatives hold the point velocities' whole grid steps (their derivative 0), as differences of h below a grid step see.
   serve: one command a line on stdin, one answer a line (paths are raw float64 files, C order):
     forward <U0 in> <final out>     U0: N x V intensive (rho, rho v, E) at the lattice cells; runs the steps, keeping the tape;
                                     final: N x (V + D + 1) rows of (Q extensive, x, volume). Answers "ok <ms> <cfl violations>".
@@ -108,6 +109,7 @@ struct Rollout {
     int n, side, steps;
     double dt, courant;
     bool moving;
+    bool steps_fixed = false;  // the moving derivatives with the whole grid steps of the point velocities held (dw = 0)
     exact_predicates::BoxN<D> box;
     Points x0;
     Mesh mesh;
@@ -209,7 +211,7 @@ struct Rollout {
             if (moving) {
                 fv.time_step(courant);
                 const hydro::MeshDerivative<Mesh> geometry(mesh);
-                fv.step_moving_tangent(dt, dq, dx, geometry);
+                fv.step_moving_tangent(dt, dq, dx, geometry, steps_fixed);
             } else {
                 fv.time_step_tangent(courant, dq);
                 fv.step_tangent(dt, dq);
@@ -265,7 +267,7 @@ struct Rollout {
                 load_positions(xs);
                 Kokkos::deep_copy(Kokkos::subview(fv.state(), std::make_pair(0, n), Kokkos::ALL), Kokkos::subview(tape, s, Kokkos::ALL, Kokkos::ALL));
                 const hydro::MeshDerivative<Mesh> geometry(mesh);
-                fv.step_moving_adjoint(dt, qbar, xbar, geometry);
+                fv.step_moving_adjoint(dt, qbar, xbar, geometry, steps_fixed);
             }
         }
         Kokkos::deep_copy(hq, qbar);
@@ -282,6 +284,7 @@ int serve(int argc, char** argv) {
     Rollout<D> r(std::stoi(flag(argc, argv, "--n", "64")), std::stoi(flag(argc, argv, "--steps", "100")), std::stod(flag(argc, argv, "--dt", "1e-3")),
                  std::stod(flag(argc, argv, "--gamma", "1.6666666666666667")), moving, std::stod(flag(argc, argv, "--courant", "0.3")),
                  std::stod(flag(argc, argv, "--jitter", "0")));
+    r.steps_fixed = has(argc, argv, "--steps-fixed");
     const int V = Rollout<D>::V;
     std::string line;
     std::cout.precision(17);
