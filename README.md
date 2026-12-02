@@ -79,7 +79,7 @@ hydro_kh2d <N> [--moving] [--out-times=t,...] [--stop-after=<s>] [--resume] ...
 hydro_1d <problem> <N> [--moving] [--limiter=face|none|minmod|vanleer] [--dt=luna|arepo|fixed] [--courant=c] ...
 hydro_wave3d <sound|simple|vortex|tube> <nx> [--moving] [--precision=...]
 hydro_sedov <side> grid --grid [--kernel=cuda|kokkos] [--limiter=minmod|mc|vanleer] [--riemann=hllc|hll] [--cfl=0.8]
-            [--tile=x,y,z] [--split=1|0] [--specialise=1|0] [--bounded=1|0] [--steps=max] [--out=file.npy]
+            [--tile=x,y,z] [--split=1|0] [--specialise=1|0] [--bounded=1|0] [--boundary=outflow|periodic|reflective|diode] [--floors] [--first-order] [--in=U0.npy] [--length=L] [--gamma=g] [--t-end=t] [--steps=max] [--out=file.npy]
 sbatch -o <logs>/hydro-%j.out scripts/hydro_a100.sh build-cuda <out> <mode>
 ```
 
@@ -103,22 +103,14 @@ sbatch -o <logs>/hydro-%j.out scripts/hydro_a100.sh build-cuda <out> <mode>
 
   A predictor kernel and a faces kernel run the step; the faces kernel also leaves the next time step. `--split=0` runs the whole step in one kernel. Both come as a hand-written CUDA kernel (`grid_cuda.hpp`) and as a Kokkos kernel with the same numbering; the Kokkos kernel also runs on the CPU. Without FMA contraction (`-DLUNA_BIT_EXACT=ON`) a step gives LUNA's bits. The design and plan are in `research_notes/fixed_grid_2026-11-19.md`.
 
-  **Speed so far.** What was measured, and what was not yet:
-  - **The setting:** Sedov 3D only, FP64, HLLC, zero-gradient boundaries, no floors, from LUNA's own initial bits. One A100 node (ravg1002, SM clock 1305 MHz), in the same jobs as LUNA's production Pallas step, with medians of alternating rounds (jobs 32908516/17).
-  - **Our build:** the default one, with FMA contraction. LUNA's Triton kernels contract no FMAs, so the two do not execute the same instructions; the bit-exact build (`-DLUNA_BIT_EXACT=ON`) has not been timed against LUNA yet.
-  - **The CUDA kernels**, instantiated for the run's limiter and boundary:
-    - 256³: 1.91 G cell updates/s with minmod, 1.73 with MC;
-    - 384³: 1.74 G with minmod, 1.65 with MC.
-  - **LUNA on the same runs:** 1.09–1.14 G with minmod, 0.98–1.03 with MC.
-  - **The Kokkos kernels:** 0.73–0.78 G (not specialised).
-  - **Kernel time alone** (nsys sums, 256³, minmod): 0.53 against LUNA's 0.88 ns/cell.
+  **Speed against LUNA, like for like** (`scripts/grid_verify_a100.sh`; research note section 11):
+  - **The comparison:** our bit-exact build (`-DLUNA_BIT_EXACT=ON`, FMA off, LUNA's bits, checked in the same runs at 128³) against LUNA's production Pallas step in FP64.
+  - **The conditions:** the same A100 node, job and SM clock (1305 MHz); LUNA's own initial state; medians of three alternating rounds. ravg1002 (jobs 33199327–35, 33199880), with ravg1014 within 1–2 %.
+  - **Ahead in every case measured:** Sedov with minmod or MC, a periodic MC sound wave, reflective boundaries, and floors on, at 256³ and 384³. That is 1.44–2.04x on the whole step and 1.43–1.66x on kernel time alone; for example Sedov minmod 1.87 against 1.09 G cell updates/s at 256³, and 1.70 against 1.14 at 384³.
+  - **Floors** now have kernels of their own (`Fixed<L, B, 1>`, with launch bounds): 1.61x at 256³ and 1.44x at 384³ (jobs 33232860/61). Before, they ran the run-time kernels and were 0.87–0.96x.
+  - **Reference rows only:** our FMA build is 0–3 % above the bit-exact build. LUNA in FP32 (another precision) reaches 1.9–2.7 G. The Kokkos kernels reach 0.73–0.78 G (not specialised).
 
-  Not yet measured:
-  - other nodes;
-  - the run-time kernels (floors, first-order faces);
-  - other boundaries;
-  - smooth problems;
-  - LUNA in FP32.
+  Not yet measured: first-order faces (they still run the run-time kernels); diode boundaries; sizes other than 256³ and 384³.
 
   The step is split as LUNA's: a predictor kernel stores each cell's half-step state, then a faces kernel in blocks of 128 threads computes the fluxes and the update. Every lever is in `docs/tried.md`.
 - **Stuck mesh steps.** When the mesh's device repair leaves stuck entries, voronoi-cpp's default `Fallback::cheapest` clips the cells around them again on the device and stitches them in (local repair) up to n / 64 stuck entries, and rebuilds the mesh past that or when the local repair does not finish. Before abd3d39 a few stuck entries went to a host finish and more to a rebuild. `hydro_sedov` prints `stuck_steps`, `local_repairs`, `local_cells` and `rebuilds` in its `mesh_updates` line. Moving Sedov to 1e4 yr, two runs per commit: nothing stuck at 128³; at 256³ (919 steps) one run on abd3d39 had one step with 6 stuck entries, repaired locally (49 cells, no rebuild), and ended with the same bits as the runs that did not stick. Which step sticks follows the order of the device flips' atomics, so it changes from run to run.
@@ -331,7 +323,7 @@ Every mode on one A100 40 GB (node ravg1079, SM clock 1305 MHz), Sedov 3D, 40 st
 | **peak GB**, moving, FP64 / `grad16` | 0.074 / 0.071 | 0.59 / 0.57 | 4.71 / 4.52 | 15.9 / 15.3 | 37.7 / 36.2 |
 | **peak GB**, LUNA | | 0.03 | 0.21 | 0.57 | 1.34 |
 
-Per cell that is 2247 B moving and 1199 B static in FP64, 2155 and 1107 B in `grad16`, the same at every size from 128³; LUNA 80 B at 256³. All luna-cpp modes are flat from 128³ up; LUNA saturates from 192³. The fixed grid runs 1.8 times LUNA's rate at 256³ (with FMA contraction in our build and none in LUNA's kernels; the fixed-grid section above states its measured scope). Per face the Voronoi gap is smaller: a LUNA cell has 3 faces of its own, ours 7.95, so the static hydro runs 1.53 G face fluxes/s at 128³ in FP64 (1.74 in `grad16`) against LUNA's 2.64 G, 58 % (66 %) of its rate. Moving Sedov 128³ takes 8.23 GPU seconds to 1e4 yr in `grad16` (349 steps, job 32906612 on voronoi-cpp 7da61fb; 8.68 on 1741a1a, job 32575043).
+Per cell that is 2247 B moving and 1199 B static in FP64, 2155 and 1107 B in `grad16`, the same at every size from 128³; LUNA 80 B at 256³. All luna-cpp modes are flat from 128³ up; LUNA saturates from 192³. The fixed grid's row and LUNA's row are not like for like: ours is the default build (FMA contraction) with minmod, LUNA's runs MC, and the two are timed differently. Like for like, the fixed grid runs 1.72 times LUNA with minmod and 1.73 times with MC at 256³; see the fixed-grid section above. That comparison uses our bit-exact build against LUNA FP64 with the same limiter, the same job and node, alternating rounds and the median step. LUNA's MC rate there is 0.98 G at 256³, against 1.06 here, which takes the median of its 10-step windows on another node. Per face the Voronoi gap is smaller: a LUNA cell has 3 faces of its own, ours 7.95, so the static hydro runs 1.53 G face fluxes/s at 128³ in FP64 (1.74 in `grad16`) against LUNA's 2.64 G, 58 % (66 %) of its rate. Moving Sedov 128³ takes 8.23 GPU seconds to 1e4 yr in `grad16` (349 steps, job 32906612 on voronoi-cpp 7da61fb; 8.68 on 1741a1a, job 32575043).
 
 ### Against resolution
 

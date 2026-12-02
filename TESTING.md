@@ -172,3 +172,7 @@ research_notes/super_tube_v2_2026-11-18.md.
   `grid_test` builds.
 - **Speed.** `scripts/grid_compare_a100.sh` times CUDA, Kokkos and LUNA in one job, in alternating rounds from LUNA's initial bits:
   whole steps and nsys kernel sums. Results are in research_notes/fixed_grid_2026-11-19.md.
+- **Like-for-like verification.** `scripts/grid_verify_a100.sh` times the bit-exact build and the FMA build against LUNA FP64, plus a
+  LUNA FP32 reference row. It runs Sedov minmod and MC, a periodic sound wave, floors, and reflective boundaries, all in one job on one
+  node: alternating rounds, kernel sums and the clock log, plus agreement at 128³ (bit-exact equals LUNA bit for bit).
+  `SIDES`, `CASES`, `AGREE`, `STEPS` select the work, so each case can run as a 15-minute gpudev job.

@@ -29,6 +29,9 @@ if [[ -n "${GRID_VARIANT:-}" ]]; then
     dir="$dir-$GRID_VARIANT"
     cfg+=("-DCMAKE_CXX_FLAGS=${GRID_DEFINES:-}")
 fi
+# Compute nodes have no network: LUNA_VORONOI_SOURCE=<voronoi-cpp checkout> (and LUNA_VORONOI_COMMIT=<sha>) in the environment.
+[[ -n "${LUNA_VORONOI_SOURCE:-}" ]] && cfg+=("-DLUNA_VORONOI_SOURCE=$LUNA_VORONOI_SOURCE")
+[[ -n "${LUNA_VORONOI_COMMIT:-}" ]] && cfg+=("-DLUNA_VORONOI_COMMIT=$LUNA_VORONOI_COMMIT")
 mkdir -p "$dir"
 cmake -S "$root" -B "$dir" "${cfg[@]}" >"$dir/configure.log" 2>&1 || { tail -30 "$dir/configure.log"; exit 1; }
 cmake --build "$dir" --parallel "${SLURM_CPUS_PER_TASK:-4}" --target "${targets[@]}" 2>&1 | grep -E "error|warning|Error" | grep -v "^make" | head -60 || true

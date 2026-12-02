@@ -5,6 +5,7 @@
 #include "build_info.hpp"
 #include "finite_volume.hpp"
 #include "grid_finite_volume.hpp"
+#include "npy.hpp"
 #include "snapshot.hpp"
 #include "support.hpp"
 
@@ -435,7 +436,15 @@ void run_grid(const Options& o, int argc, char** argv) {
     g::Options go;
     const std::string limiter = flag(argc, argv, "--limiter", "minmod");
     go.limiter = limiter == "mc" ? g::Limiter::mc : limiter == "vanleer" ? g::Limiter::van_leer : g::Limiter::minmod;
-    go.boundary = g::Boundary::outflow;
+    // --boundary (LUNA's BOUNDARY codes: periodic, outflow = zero gradient, reflective, diode), --floors (preserve_face_states,
+    // smallr = smallc = 1e-10), --first-order (allow_first_order_faces): the cases of the verification against LUNA.
+    const std::string boundary = flag(argc, argv, "--boundary", "outflow");
+    go.boundary = boundary == "periodic"     ? g::Boundary::periodic
+                  : boundary == "reflective" ? g::Boundary::reflective
+                  : boundary == "diode"      ? g::Boundary::diode
+                                             : g::Boundary::outflow;
+    go.floors = flag(argc, argv, "--floors", "") == "1";
+    go.allow_first_order = flag(argc, argv, "--first-order", "") == "1";
     go.cfl = std::stod(flag(argc, argv, "--cfl", "0.8"));
     const std::string kernel = flag(argc, argv, "--kernel", "cuda");
     go.kernel = kernel == "kokkos" ? g::Kernel::kokkos : g::Kernel::cuda;
@@ -443,8 +452,13 @@ void run_grid(const Options& o, int argc, char** argv) {
     go.specialise = flag(argc, argv, "--specialise", "1") == "1";
     go.bounded = flag(argc, argv, "--bounded", "1") == "1";
     if (const std::string t = flag(argc, argv, "--tile", ""); !t.empty()) std::sscanf(t.c_str(), "%d,%d,%d", &go.tile[0], &go.tile[1], &go.tile[2]);
+    // --length (the cube's edge) and --gamma for another problem's state from --in; --t-end, the run's end time (Sedov's 1e4 yr).
+    const double edge = std::stod(flag(argc, argv, "--length", "0")), gamma = std::stod(flag(argc, argv, "--gamma", "0"));
+    const double t_end = std::stod(flag(argc, argv, "--t-end", "0")) > 0 ? std::stod(flag(argc, argv, "--t-end", "0")) : sedov.t_end();
+    const std::array<double, 3> sides = edge > 0 ? std::array<double, 3>{edge, edge, edge}
+                                                 : std::array<double, 3>{o.box.side[0], o.box.side[1], o.box.side[2]};
     Kokkos::Timer timer;
-    g::GridFiniteVolume<3, R> fv(exec, {n, n, n}, {o.box.side[0], o.box.side[1], o.box.side[2]}, sedov.gamma, go);
+    g::GridFiniteVolume<3, R> fv(exec, {n, n, n}, sides, gamma > 0 ? gamma : sedov.gamma, go);
     const g::Params& p = fv.params();
     {  // sedov3d.sedov_blast_3d with units: background at rest, p_inject = (gamma - 1) E / (8 dx dy dz) on top in the central cells
         const double V = 8 * p.dx[0] * p.dx[1] * p.dx[2], p_inject = (sedov.gamma - 1.0) * (sedov.energy() / V);
@@ -471,6 +485,12 @@ void run_grid(const Options& o, int argc, char** argv) {
                         U(4, c) = inject ? E_blast : E_bg;
                     }
         }
+        // --in=U0.npy: any initial conserved state (5, n, n, n), as LUNA wrote it (scripts/luna_grid_time.py ic_out=).
+        if (const std::string in = flag(argc, argv, "--in", ""); !in.empty()) {
+            const Npy u0 = read_npy(in);
+            if (u0.values.size() != U.size()) throw std::invalid_argument("--in: not a (5, n, n, n) state: " + in);
+            for (std::size_t m = 0; m < u0.values.size(); ++m) U.data()[m] = u0.values[m];
+        }
         Kokkos::deep_copy(fv.state(), U);
         fv.refresh();
     }
@@ -484,16 +504,16 @@ void run_grid(const Options& o, int argc, char** argv) {
     };
     const std::array<double, 5> before = sums();
     std::cout << "grid: n=" << n << "^3 kernel=" << kernel << " split=" << go.split << " specialise=" << go.specialise << " bounded=" << go.bounded << " tile=" << fv.tile()[0] << "," << fv.tile()[1] << "," << fv.tile()[2]
-              << " limiter=" << limiter << " riemann=" << o.riemann << " cfl=" << go.cfl << " t_end=" << sedov.t_end()
+              << " limiter=" << limiter << " riemann=" << o.riemann << " cfl=" << go.cfl << " boundary=" << boundary << " floors=" << go.floors << " first_order=" << go.allow_first_order << " t_end=" << t_end
               << " setup_s=" << timer.seconds() << "\n";
     std::vector<double> wall_ms;
     double t = 0;
     long long steps = 0;
     Kokkos::Timer wall;
     double dt = fv.time_step();
-    while (t < sedov.t_end() && (o.max_steps == 0 || steps < o.max_steps)) {
+    while (t < t_end && (o.max_steps == 0 || steps < o.max_steps)) {
         Kokkos::Timer step_timer;
-        if (t + dt > sedov.t_end()) dt = sedov.t_end() - t;
+        if (t + dt > t_end) dt = t_end - t;
         fv.step(dt);
         t += dt;
         dt = fv.time_step();  // fences: the step is done
@@ -569,7 +589,7 @@ int main(int argc, char** argv) {
                      " [--snapshots=10] [--steps=max] [--input-order] [--memory] [--gradients] [--cold=f]"
                      " [--curve=morton|hilbert|moore|gray|row|rcm] [--every=k] [--far=share] [--owner-faces] [--owner-bit] [--plain-faces] [--phases] [--keep-mesh]\n"
                      "       hydro_sedov <side> grid --grid [--kernel=cuda|kokkos] [--limiter=minmod|mc|vanleer] [--riemann=hllc|hll] [--cfl=0.8]"
-                     " [--tile=x,y,z] [--split=1|0] [--specialise=1|0] [--bounded=1|0] [--steps=max] [--out=file.npy]\n";
+                     " [--tile=x,y,z] [--split=1|0] [--specialise=1|0] [--bounded=1|0] [--boundary=outflow|periodic|reflective|diode] [--floors] [--first-order] [--in=U0.npy] [--length=L] [--gamma=g] [--t-end=t] [--steps=max] [--out=file.npy]\n";
         return 2;
     }
     if (flag(argc, argv, "--memory", "") == "1") DeviceMemory::start();
