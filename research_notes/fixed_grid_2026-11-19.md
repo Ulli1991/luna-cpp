@@ -510,3 +510,51 @@ Cost:
 - 12 more kernel pairs per dimension and Riemann solver;
 - hydro_sedov grows from 16.3 to 17.1 MB, and its compile from 340 to 363 s;
 - grid_test grows from 5.8 to 10.8 MB, and its compile from 50 to 76 s.
+
+## 11. Like-for-like verification against LUNA (2026-12-02)
+
+From main 0fecec0 plus the verification flags (branch `grid-verify`), `scripts/grid_verify_a100.sh`. **The headline is our bit-exact build (FMA off) against LUNA FP64.** The FMA build and LUNA FP32 are reference rows only.
+
+**Matched:**
+- **Hardware:** the same node, job and SM clock (1305 MHz, logged every second).
+- **Initial state:** LUNA's own (`ic_out=` / `--in=`).
+- **Numerics:** HLLC, FP64 and CFL 0.8, with each case's limiter, boundary and floors flag; each run takes its own CFL time step.
+- **Timing:** three alternating rounds (LUNA, FMA, bit-exact) and their medians; nsys kernel sums (LUNA with `--cuda-graph-trace=node`).
+- **Bits:** the bit-exact build equals LUNA bit for bit in all five cases (128³ x 100 steps, job 33199326).
+
+**Not matched:**
+- **Bits at size:** they were checked at 128³, not at the timed sizes.
+- **Untriggered branches:** in 100 Sedov steps at 128³ the blast does not reach the walls, and the floors leave the state unchanged. Those two cases check the code paths, not the branches; `grid_test`'s 25 LUNA cases cover the branches.
+- **Host loops:** LUNA's step runs from its JAX loop, ours from C++. Each whole step includes that code's own host loop.
+- **Kernel code:** the code differs (Triton through Pallas against CUDA). Ours is compiled for each limiter and boundary, except with floors.
+
+**ravg1002:** one 15-minute gpudev job per case (jobs 33199327–35 and 33199880), with 30 steps and the median after 5. Throughput is in G cell updates/s, given as whole step / kernel only.
+
+| case | size | LUNA FP64 | ours, bit-exact | ratio | ours, FMA (reference) | LUNA FP32 (reference, not matched) |
+|---|---|---|---|---|---|---|
+| Sedov minmod, zero gradient | 256³ | 1.090 / 1.125 | 1.872 / 1.844 | **1.72 / 1.64** | 1.913 / 1.891 | 2.30 |
+| | 384³ | 1.140 / 1.135 | 1.701 / 1.694 | **1.49 / 1.49** | 1.738 / 1.720 | 2.56 |
+| Sedov MC, zero gradient | 256³ | 0.982 / 1.003 | 1.694 / 1.662 | **1.73 / 1.66** | 1.734 / 1.715 | 2.35 |
+| | 384³ | 1.026 / 1.020 | 1.634 / 1.603 | **1.59 / 1.57** | 1.655 / 1.640 | 2.38 |
+| sound wave MC, periodic | 256³ | 1.000 / 1.017 | 1.587 / 1.569 | **1.59 / 1.54** | 1.593 / 1.589 | 2.33 |
+| | 384³ | 1.051 / 1.032 | 1.521 / 1.510 | **1.45 / 1.46** | 1.546 / 1.537 | 2.38 |
+| Sedov minmod, reflective | 256³ | 0.890 / 1.103 | 1.816 / 1.794 | **2.04 / 1.63** | 1.850 / 1.830 | 1.93 |
+| | 384³ | 0.931 / 1.120 | 1.626 / 1.605 | **1.75 / 1.43** | 1.635 / 1.665 | 2.03 |
+| Sedov minmod, floors | 256³ | 1.109 / 1.145 | 1.068 / 1.013 | **0.96 / 0.89** | 1.162 / 1.104 | 2.40 |
+| | 384³ | 1.151 / 1.148 | 1.002 / 0.933 | **0.87 / 0.81** | 1.112 / 1.032 | 2.63 |
+
+**ravg1014 (gpu1):** one job, 33195565, with 100 steps and the median after 10. The 384³ reflective case was not reached before the time limit. Bit-exact over LUNA, whole step / kernel only:
+- Sedov minmod: 1.71 / 1.63 at 256³; 1.49 / 1.49 at 384³.
+- Sedov MC: 1.73 / 1.65; 1.59 / 1.57.
+- Sound wave: 1.58 / 1.54; 1.45 / 1.45.
+- Reflective: 2.03 / 1.62 at 256³.
+- Floors: 0.97 / 0.88 at 256³; 0.88 whole step at 384³.
+
+These are within 1–2 % of ravg1002.
+
+**Verdict:**
+- **Ahead** wherever the specialised kernels run: 1.45–2.04x whole step and 1.43–1.66x kernel only. That covers both limiters and the zero-gradient, periodic and reflective boundaries, at 256³ and 384³.
+- **Behind with floors:** 0.87–0.96x whole step and 0.81–0.89x kernel only. With floors our step falls back to the run-time faces kernel, which has neither `Fixed<L,B,G>` nor launch bounds, while LUNA keeps its split kernels. Specialising the floors path is the obvious lever; it is not done.
+- **LUNA with reflective boundaries:** its whole step is about 20 % slower than its kernels (0.89–0.93 against 1.10–1.12 G); the cause was not investigated.
+- **Our FMA build:** 1–3 % above the bit-exact build on the specialised path, and 9–11 % above with floors.
+- **LUNA FP32** (another precision) stays ahead of every FP64 row.

@@ -103,22 +103,14 @@ sbatch -o <logs>/hydro-%j.out scripts/hydro_a100.sh build-cuda <out> <mode>
 
   A predictor kernel and a faces kernel run the step; the faces kernel also leaves the next time step. `--split=0` runs the whole step in one kernel. Both come as a hand-written CUDA kernel (`grid_cuda.hpp`) and as a Kokkos kernel with the same numbering; the Kokkos kernel also runs on the CPU. Without FMA contraction (`-DLUNA_BIT_EXACT=ON`) a step gives LUNA's bits. The design and plan are in `research_notes/fixed_grid_2026-11-19.md`.
 
-  **Speed so far.** What was measured, and what was not yet:
-  - **The setting:** Sedov 3D only, FP64, HLLC, zero-gradient boundaries, no floors, from LUNA's own initial bits. One A100 node (ravg1002, SM clock 1305 MHz), in the same jobs as LUNA's production Pallas step, with medians of alternating rounds (jobs 32908516/17).
-  - **Our build:** the default one, with FMA contraction. LUNA's Triton kernels contract no FMAs, so the two do not execute the same instructions; the bit-exact build (`-DLUNA_BIT_EXACT=ON`) has not been timed against LUNA yet.
-  - **The CUDA kernels**, instantiated for the run's limiter and boundary:
-    - 256³: 1.91 G cell updates/s with minmod, 1.73 with MC;
-    - 384³: 1.74 G with minmod, 1.65 with MC.
-  - **LUNA on the same runs:** 1.09–1.14 G with minmod, 0.98–1.03 with MC.
-  - **The Kokkos kernels:** 0.73–0.78 G (not specialised).
-  - **Kernel time alone** (nsys sums, 256³, minmod): 0.53 against LUNA's 0.88 ns/cell.
+  **Speed against LUNA, like for like** (`scripts/grid_verify_a100.sh`; research note section 11):
+  - **The comparison:** our bit-exact build (`-DLUNA_BIT_EXACT=ON`, FMA off, LUNA's bits, checked in the same runs at 128³) against LUNA's production Pallas step in FP64.
+  - **The conditions:** the same A100 node, job and SM clock (1305 MHz); LUNA's own initial state; medians of three alternating rounds. ravg1002 (jobs 33199327–35, 33199880), with ravg1014 within 1–2 %.
+  - **Ahead with the specialised kernels:** Sedov with minmod or MC, a periodic MC sound wave, and reflective boundaries, at 256³ and 384³. That is 1.45–2.04x on the whole step and 1.43–1.66x on kernel time alone; for example Sedov minmod 1.87 against 1.09 G cell updates/s at 256³, and 1.70 against 1.14 at 384³.
+  - **Behind with floors:** 0.87–0.96x on the whole step and 0.81–0.89x on kernel time. Floors run the run-time kernels, which are not specialised.
+  - **Reference rows only:** our FMA build is 1–11 % above the bit-exact build. LUNA in FP32 (another precision) reaches 1.9–2.7 G. The Kokkos kernels reach 0.73–0.78 G (not specialised).
 
-  Not yet measured:
-  - other nodes;
-  - the run-time kernels (floors, first-order faces);
-  - other boundaries;
-  - smooth problems;
-  - LUNA in FP32.
+  Not yet measured: first-order faces; diode boundaries; sizes other than 256³ and 384³.
 
   The step is split as LUNA's: a predictor kernel stores each cell's half-step state, then a faces kernel in blocks of 128 threads computes the fluxes and the update. Every lever is in `docs/tried.md`.
 - **Stuck mesh steps.** When the mesh's device repair leaves stuck entries, voronoi-cpp's default `Fallback::cheapest` clips the cells around them again on the device and stitches them in (local repair) up to n / 64 stuck entries, and rebuilds the mesh past that or when the local repair does not finish. Before abd3d39 a few stuck entries went to a host finish and more to a rebuild. `hydro_sedov` prints `stuck_steps`, `local_repairs`, `local_cells` and `rebuilds` in its `mesh_updates` line. Moving Sedov to 1e4 yr, two runs per commit: nothing stuck at 128³; at 256³ (919 steps) one run on abd3d39 had one step with 6 stuck entries, repaired locally (49 cells, no rebuild), and ended with the same bits as the runs that did not stick. Which step sticks follows the order of the device flips' atomics, so it changes from run to run.
