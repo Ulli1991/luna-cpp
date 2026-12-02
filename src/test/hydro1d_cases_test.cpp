@@ -287,6 +287,10 @@ int main(int argc, char* argv[]) {
         const Run r = simulate("super-v2-l", 256, Motion::moving, Limiter::face_centroid, 0, 0.35, true, 100000, 1e-2);
         check.expect(r.reached && r.smallest > 1e-3 * h, "super-v2-l N=256 moving to t = 0.35 (#30): t = " + sci(r.t) + " after " + std::to_string(r.steps) +
                                                              " steps, smallest cell " + sci(r.smallest / h) + " h (> 1e-3 h)");
+        // The default (Adapt::mass, derefinement only: below half the target mass within 1 h, and the 0.03 h safeguard).
+        const Run d = simulate("super-v2-l", 256, Motion::moving, Limiter::face_centroid, 0, 0.35, true, 100000);
+        check.expect(d.reached && d.smallest > 1e-3 * h, "super-v2-l N=256 moving to t = 0.35 (#30), the default: t = " + sci(d.t) + " after " +
+                                                             std::to_string(d.steps) + " steps, smallest cell " + sci(d.smallest / h) + " h (> 1e-3 h)");
         return check.failed() != 0;
     }
 
@@ -318,7 +322,11 @@ int main(int argc, char* argv[]) {
         if (row.issue == luna_gates::waits) continue;
         const Measured m = measure(name, row.n, Motion::moving);
         if (row.issue > 0) {
-            check.expect(!m.reached || m.steps < 16, at + " moving: the known failure of luna-cpp#" + std::to_string(row.issue) + " (stops at t = " + sci(m.t) + "); if it now reaches t_end, update the gate");
+            // Still failing: it stops, or it reaches t_end wrong (L1 rho above 0.1: the vacuum problem under the default derefinement
+            // keeps 3 cells and errs by the whole mass; luna-cpp static: 8.6e-3 at N = 256).
+            const bool wrong = m.reached && !(m.l1[0] <= 0.1);
+            check.expect(!m.reached || m.steps < 16 || wrong, at + " moving: the known failure of luna-cpp#" + std::to_string(row.issue) + " (t = " + sci(m.t) +
+                                                                  ", L1 rho " + sci(m.l1[0]) + "); if it now reaches t_end right, update the gate");
             continue;
         }
         bool ok = m.reached;
