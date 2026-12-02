@@ -275,7 +275,8 @@ The Pallas (Triton) kernels and `U + dt dU` were not rewritten: their bits came 
 **References in luna-reference-solutions** (branch `fixed-grid`, `luna/`):
 - `grid_bits`;
 - `sedov3d/sedov3d_128.npz`: LUNA's Sedov run to 1e4 yr, 1075 steps, 1.09 G cell updates/s on ravg1196 for the whole jitted run;
-- `sound3d`: luna-cpp's sound wave, amplitudes 1e-3 and 1e-6, nx 64, 128 and 256.
+- `sound3d`: luna-cpp's sound wave, amplitudes 1e-3 and 1e-6, nx 64 and 128. The nx 256 runs (2 x 42 MB) are not stored, by the owner's decision of 2026-12-02; their sha256 is in the manifest's provenance, and `scripts/luna_grid_refs_a100.sh` makes them again;
+- `grid_verify` (branch `grid-verify`, in `luna/` and `luna-cpp/`): the 128³ agreement states of section 11.
 
 All are from SLURM 32610243, LUNA 60cf841. The 3D 128³ bits case (81 MB) stays in `/ptmp/uli/luna-cpp-fixed-grid/luna_refs/grid_bits`, out of luna-reference-solutions, because of the /raven/u quota.
 
