@@ -112,23 +112,36 @@ void split_cuda(const Launch<D>& l) {
     }
     step_kernel<D, Riemann, true, S><<<l.blocks, l.threads, 0, l.stream>>>(l.W, l.H, l.a, l.p, l.dt, l.tile, l.tiles, l.key);
 }
-// The dispatch over the boundary for limiter L (lever 5). Used by: step_cuda().
-template <int D, class Riemann, int L>
+// The dispatch over the boundary for limiter L and face guard G (lever 5; G 1, the floors, since the verification). Used by:
+// step_cuda().
+template <int D, class Riemann, int L, int G>
 void split_cuda_boundary(const Launch<D>& l) {
     switch (l.W.boundary) {
         case Boundary::periodic:
-            return split_cuda<D, Riemann, Fixed<L, 0, 0>>(l);
+            return split_cuda<D, Riemann, Fixed<L, 0, G>>(l);
         case Boundary::outflow:
-            return split_cuda<D, Riemann, Fixed<L, 1, 0>>(l);
+            return split_cuda<D, Riemann, Fixed<L, 1, G>>(l);
         case Boundary::reflective:
-            return split_cuda<D, Riemann, Fixed<L, 2, 0>>(l);
+            return split_cuda<D, Riemann, Fixed<L, 2, G>>(l);
         default:
-            return split_cuda<D, Riemann, Fixed<L, 4, 0>>(l);
+            return split_cuda<D, Riemann, Fixed<L, 4, G>>(l);
+    }
+}
+// The dispatch over the limiter for face guard G. Used by: step_cuda().
+template <int D, class Riemann, int G>
+void split_cuda_limiter(const Launch<D>& l) {
+    switch (l.p.limiter) {
+        case Limiter::minmod:
+            return split_cuda_boundary<D, Riemann, 0, G>(l);
+        case Limiter::mc:
+            return split_cuda_boundary<D, Riemann, 1, G>(l);
+        default:
+            return split_cuda_boundary<D, Riemann, 2, G>(l);
     }
 }
 
 // Launches the step on `stream`: tile cells per block, tiles per axis; with split, first the predictor pass. specialise: the split step
-// runs a kernel instantiated for the limiter and boundary (and no floors or first-order faces; with them, the run-time kernel).
+// runs a kernel instantiated for the limiter, the boundary and the floors (without first-order faces; with them, the run-time kernel).
 // Used by: GridFiniteVolume::step.
 template <int D, class Riemann>
 void step_cuda(cudaStream_t stream, const Field<D>& W, const HalfField<D>& H, bool split, bool specialise, bool bounded, const Arrays& a,
@@ -143,15 +156,9 @@ void step_cuda(cudaStream_t stream, const Field<D>& W, const HalfField<D>& H, bo
     (void)specialise;
     return split_cuda<D, Riemann, Fixed<>>(l);
 #else
-    if (!specialise || p.floors || p.allow_first_order) return split_cuda<D, Riemann, Fixed<>>(l);
-    switch (p.limiter) {
-        case Limiter::minmod:
-            return split_cuda_boundary<D, Riemann, 0>(l);
-        case Limiter::mc:
-            return split_cuda_boundary<D, Riemann, 1>(l);
-        default:
-            return split_cuda_boundary<D, Riemann, 2>(l);
-    }
+    if (!specialise || p.allow_first_order) return split_cuda<D, Riemann, Fixed<>>(l);
+    if (p.floors) return split_cuda_limiter<D, Riemann, 1>(l);
+    return split_cuda_limiter<D, Riemann, 0>(l);
 #endif
 }
 

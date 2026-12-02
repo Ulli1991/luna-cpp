@@ -554,7 +554,20 @@ These are within 1–2 % of ravg1002.
 
 **Verdict:**
 - **Ahead** wherever the specialised kernels run: 1.45–2.04x whole step and 1.43–1.66x kernel only. That covers both limiters and the zero-gradient, periodic and reflective boundaries, at 256³ and 384³.
-- **Behind with floors:** 0.87–0.96x whole step and 0.81–0.89x kernel only. With floors our step falls back to the run-time faces kernel, which has neither `Fixed<L,B,G>` nor launch bounds, while LUNA keeps its split kernels. Specialising the floors path is the obvious lever; it is not done.
+- **Behind with floors:** 0.87–0.96x whole step and 0.81–0.89x kernel only. With floors our step falls back to the run-time faces kernel, which has neither `Fixed<L,B,G>` nor launch bounds, while LUNA keeps its split kernels. The next subsection fixes this.
 - **LUNA with reflective boundaries:** its whole step is about 20 % slower than its kernels (0.89–0.93 against 1.10–1.12 G); the cause was not investigated.
 - **Our FMA build:** 1–3 % above the bit-exact build on the specialised path, and 9–11 % above with floors.
 - **LUNA FP32** (another precision) stays ahead of every FP64 row.
+
+**Floors specialised (2026-12-02).** `Fixed<L,B,G>`'s face guard G is now a bit mask: bit 0 for floors, bit 1 for first-order faces. The split step dispatches floors runs to `Fixed<L,B,1>`, which has the launch bounds of lever 8. First-order faces keep the run-time kernels.
+- **Bits:** `grid_test` passes, bit-exact against LUNA (119 checks) on the 25 stored cases, whose 1D, 2D and 3D floors cases trigger the floors; 39 checks on lrs `grid_bits`; and 119 in the FMA build (job 33233574). At 128³ the Sedov floors run equals LUNA bit for bit.
+- **Speed:** the same matched setup on ravg1002 at 1305 MHz (jobs 33232860/61):
+
+| case | size | LUNA FP64 | ours, bit-exact | ratio | ours, FMA (reference) | LUNA FP32 (reference) |
+|---|---|---|---|---|---|---|
+| Sedov minmod, floors | 256³ | 1.113 / 1.144 | 1.796 / 1.780 | **1.61 / 1.56** (was 0.96 / 0.89) | 1.837 / 1.820 | 2.60 |
+| | 384³ | 1.151 / 1.146 | 1.662 / 1.643 | **1.44 / 1.43** (was 0.87 / 0.81) | 1.656 / 1.669 | 2.64 |
+
+- **The floors run within 4 % of the minmod run without floors** (1.87 and 1.70 G). LUNA's floors are free for LUNA too.
+- **Cost:** hydro_sedov 20.6 -> 21.8 MB, from 12 more kernel pairs per dimension and Riemann solver. No build time was measured against a matching baseline.
+- **The verdict is now ahead in every measured case**, by 1.44–2.04x whole step and 1.43–1.66x kernel only.
