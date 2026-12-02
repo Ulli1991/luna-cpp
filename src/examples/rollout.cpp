@@ -31,6 +31,9 @@ static const char usage[] = R"(Usage: rollout --dim=2|3 --n=<cells a side> --ste
                                     dQ: N x V (extensive) at the end. Answers "ok <ms>".
     cfl <U0 in>                     "ok <time_step(courant) at U0>".
     geometry <out>                  N x (D + 1) rows of (x, volume) of the initial lattice. Answers "ok".
+    logmode off|ref|cmp             moving: ref stores the next forward's switches (face lists, regularisation regime, quantised
+                                    positions per step); cmp counts per step the cells where they differ from the reference.
+    counts <out>                    the last cmp forward's counts: steps x 3 int64 (faces, regime, position). Answers "ok".
     memory                          "ok <peak device bytes> <bytes now>" (Kokkos Tools allocation callbacks).
     quit
 The fixed dt is checked against time_step(courant) of every step; the steps where it is larger are counted.
@@ -176,9 +179,66 @@ struct Rollout {
             if (moving) Kokkos::deep_copy(Kokkos::subview(xtape, s, Kokkos::ALL, Kokkos::ALL), Kokkos::subview(fv.positions(), std::make_pair(0, n), Kokkos::ALL));
             const double cfl_dt = fv.time_step(courant);
             violations += cfl_dt < dt;
+            if (moving && log_mode > 0) log_step(s);
             fv.step(dt);
         }
         return violations;
+    }
+
+    // The moving step's switches, per step: each cell's face list (a hash of its neighbours), its regularisation regime (0 off,
+    // 1 the ramp, 2 saturated) and its quantised position. log_mode 1 stores them as the reference, 2 counts per step the cells
+    // where each differs from it (counts: steps x 3). Used by: forward() ("logmode").
+    int log_mode = 0;
+    Kokkos::View<std::uint64_t**, Memory> ref_topo;
+    Kokkos::View<int**, Memory> ref_regime;
+    PointTape ref_x;
+    Kokkos::View<long long* [3], Kokkos::HostSpace> counts;
+    void log_step(int s) {
+        if (ref_topo.extent(0) != static_cast<std::size_t>(steps)) {
+            ref_topo = Kokkos::View<std::uint64_t**, Memory>("ref_topo", steps, n);
+            ref_regime = Kokkos::View<int**, Memory>("ref_regime", steps, n);
+            ref_x = PointTape("ref_x", steps, n);
+            counts = Kokkos::View<long long* [3], Kokkos::HostSpace>("counts", steps);
+        }
+        const auto geo = fv.geometry();
+        const auto q = fv.state();
+        const auto x = fv.positions();
+        const hydro::Gas gas = fv.gas();
+        const auto topo = ref_topo;
+        const auto regime = ref_regime;
+        const auto rx = ref_x;
+        const bool store = log_mode == 1;
+        long long d_topo = 0, d_regime = 0, d_x = 0;
+        using Reg = typename FV::Regularised;
+        Kokkos::parallel_reduce(
+            "rollout::log_step", Kokkos::RangePolicy<Exec>(0, n),
+            KOKKOS_LAMBDA(int i, long long& a, long long& b, long long& c) {
+                std::uint64_t h = 0;
+                for (int k = geo.start(i); k < geo.start(i + 1); ++k) {
+                    std::uint64_t z = static_cast<std::uint64_t>(geo.other_at(k, geo.face_at(k), i)) + 0x9e3779b97f4a7c15ull;
+                    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+                    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+                    h += z ^ (z >> 31);  // a sum: independent of the list's order
+                }
+                const auto W = hydro::primitive(geo.per_volume(q, i), gas);
+                const Reg r(geo, i, W, hydro::sound_speed(W, gas));
+                const int reg = !r.active ? 0 : (r.slope != 0 ? 1 : 2);
+                if (store) {
+                    topo(s, i) = h;
+                    regime(s, i) = reg;
+                    for (int d = 0; d < D; ++d) rx(s, i, d) = x(i, d);
+                } else {
+                    a += topo(s, i) != h;
+                    b += regime(s, i) != reg;
+                    bool moved = false;
+                    for (int d = 0; d < D; ++d) moved = moved || rx(s, i, d) != x(i, d);
+                    c += moved;
+                }
+            },
+            d_topo, d_regime, d_x);
+        counts(s, 0) = d_topo;
+        counts(s, 1) = d_regime;
+        counts(s, 2) = d_x;
     }
     std::vector<double> final_rows() {
         const int w = V + D + 1;
@@ -327,6 +387,16 @@ int serve(int argc, char** argv) {
                 rows.push_back(r.V0[i]);
             }
             write_file(a, rows);
+            std::cout << "ok" << std::endl;
+        } else if (cmd == "logmode") {
+            r.log_mode = a == "ref" ? 1 : a == "cmp" ? 2 : 0;
+            std::cout << "ok" << std::endl;
+        } else if (cmd == "counts") {
+            std::vector<long long> c;
+            for (int s = 0; s < r.steps; ++s)
+                for (int k = 0; k < 3; ++k) c.push_back(r.counts.extent(0) ? r.counts(s, k) : -1);
+            std::ofstream o(a, std::ios::binary);
+            o.write(reinterpret_cast<const char*>(c.data()), static_cast<std::streamsize>(c.size() * sizeof(long long)));
             std::cout << "ok" << std::endl;
         } else if (cmd == "memory") {
             std::cout << "ok " << DeviceMemory::peak << ' ' << DeviceMemory::current << std::endl;
