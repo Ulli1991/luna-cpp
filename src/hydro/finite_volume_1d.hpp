@@ -336,6 +336,11 @@ public:
         const bool second_order = order_ == 1;
         double dt = 0;
         const auto rule_at = KOKKOS_LAMBDA(int s, double& smallest) {
+                const int i = st.line.order(s);
+                if (!Kokkos::isfinite(st.q(i, 0) + st.q(i, 1) + st.q(i, 2))) {
+                    smallest = 0.0;
+                    return;
+                }
                 typename Stencil::Cell cell[3];
                 double gap[2] = {0, 0};
                 if (moving && s >= 2 && s <= st.line.n - 3)
@@ -347,10 +352,18 @@ public:
                 const State& Wi = cell[1].W;
                 const double ci = sound_speed(Wi, st.gas);
                 const double volume = st.line.volume(s);
+                if (!(volume > 0.0) || !Kokkos::isfinite(volume + ci)) {
+                    smallest = 0.0;
+                    return;
+                }
                 double vi = Kokkos::fabs(Wi[1]);
                 if (moving) {
                     const double g = second_order ? st.gradient(cell + 1, gap[0], gap[1], 0) : 0.0;
                     vi = Kokkos::fabs(st.point_velocity(cell + 1, gap[0], gap[1], g, volume));
+                    if (!Kokkos::isfinite(vi)) {
+                        smallest = 0.0;
+                        return;
+                    }
                 }
                 if (luna) {
                     smallest = Kokkos::fmin(smallest, courant * volume / (vi + ci));
@@ -364,6 +377,10 @@ public:
                     const State Wj = t >= 0 ? st.primitive_of(t) : st.ghost(Wi, side < 0);
                     const double dist = st.length(side < 0 ? s - 1 : s);
                     const double vsig = ci + sound_speed(Wj, st.gas) - (Wj[1] - Wi[1]) * side;
+                    if (!Kokkos::isfinite(vsig)) {
+                        smallest = 0.0;
+                        return;
+                    }
                     if (vsig > 0) step = Kokkos::fmin(step, (dist + r) / vsig);
                 }
                 smallest = Kokkos::fmin(smallest, courant * step);
@@ -382,7 +399,23 @@ public:
             Kokkos::parallel_reduce("hydro1::time_step", slots, rule_at, Kokkos::Min<double>(dt));
         }
         phase_end(timings, &Timings::sweep);
-        return dt;
+        return Kokkos::isfinite(dt) ? dt : 0.0;
+    }
+
+    // Whether every cell's extensive state Q (and generator position x when moving) is finite. Used by: drivers at the end of a run (#29).
+    bool finite() const {
+        const auto q = q_;
+        const auto x = x_;
+        const bool moving = motion_ == Motion::moving;
+        int bad = 0;
+        Kokkos::parallel_reduce(
+            "hydro1::finite", Kokkos::RangePolicy<ExecSpace>(exec_, 0, n_),
+            KOKKOS_LAMBDA(int i, int& nonfinite) {
+                const double s = q(i, 0) + q(i, 1) + q(i, 2) + (moving ? x(i, 0) : 0.0);
+                nonfinite += !Kokkos::isfinite(s);
+            },
+            bad);
+        return bad == 0;
     }
 
     // One step of length dt (moving: the points then drift and the mesh's order is updated). Used by: the driver after time_step().
@@ -396,6 +429,7 @@ public:
         phase_end(timings, &Timings::fluxes);
         std::swap(q_, next_);
         if (motion_ == Motion::moving) {
+            if (!finite()) return;
             std::swap(x_, x_next_);
             const voronoi::Report report = mesh_->order(live_points());
             mesh_stats_.updates += 1;
@@ -632,8 +666,16 @@ public:
             }
             if constexpr (Moving) x_next(i, 0) = moved(x(i, 0), point[2]);
             if constexpr (Fused) {
+                if (!Kokkos::isfinite(Unew[0] + Unew[1] + Unew[2])) {
+                    smallest = 0.0;
+                    return;
+                }
                 double volume = cell[2].V, relative = 0;
                 if constexpr (Moving) {
+                    if (!Kokkos::isfinite(point[2])) {
+                        smallest = 0.0;
+                        return;
+                    }
                     keys(s) = key[2];
                     double left, right;
                     if (Inner || cell[1].real) {
@@ -653,10 +695,19 @@ public:
                     volume = (left + right) * (0.5 * line.step);
                     relative = Kokkos::fabs(point[2] - cell[2].W[1]);
                 }
+                if (!(volume > 0.0) || !Kokkos::isfinite(volume + relative)) {
+                    smallest = 0.0;
+                    return;
+                }
                 const double inv = 1.0 / volume;
                 const State Wnew = primitive(State{Unew[0] * inv, Unew[1] * inv, Unew[2] * inv}, st.gas);
                 if constexpr (!Moving) relative = Kokkos::fabs(Wnew[1]);
-                smallest = Kokkos::fmin(smallest, courant * volume / (relative + sound_speed(Wnew, st.gas)));
+                const double cnew = sound_speed(Wnew, st.gas);
+                if (!Kokkos::isfinite(relative + cnew)) {
+                    smallest = 0.0;
+                    return;
+                }
+                smallest = Kokkos::fmin(smallest, courant * volume / (relative + cnew));
             }
         }
     };
@@ -690,6 +741,7 @@ public:
             Kokkos::parallel_reduce("hydro1::step_fused", slots, kernel, Kokkos::Min<double>(smallest), Kokkos::Sum<int>(descents));
         std::swap(q_, next_);
         if constexpr (Moving) {
+            if (!(smallest > 0.0)) return 0.0;
             std::swap(x_, x_next_);
             mesh_->swap_keys();
             mesh_stats_.updates += 1;
@@ -704,7 +756,7 @@ public:
             looked_ = false;
             if (again) return time_step(courant, TimeStep::luna);
         }
-        return smallest;
+        return Kokkos::isfinite(smallest) ? smallest : 0.0;
     }
 
     // Derivatives of a static step (order 0 or 1, every wall, dt fixed): the face between positions a and b = a + 1 of load<2>(s) as

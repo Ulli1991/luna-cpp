@@ -194,6 +194,7 @@ Result simulate(const Problem& pb, const Options& o, const std::string& out) {
             next = fv.step_and_time_step(dt, o.courant);
         else
             fv.step(dt, timings);
+        if (o.fixed && !fv.finite()) break;
         t += dt;
         ++r.steps;
         while (snap < o.times.size() && t >= o.times[snap] * (1 - 1e-12) && !out.empty()) snapshot(t), ++snap;
@@ -208,7 +209,7 @@ Result simulate(const Problem& pb, const Options& o, const std::string& out) {
     exec.fence();
     r.wall_s = timer.seconds();
     r.t = t;
-    r.reached = t >= pb.t_end * (1 - 1e-12);
+    r.reached = fv.finite() && t >= pb.t_end * (1 - 1e-12);
     r.sorts = mesh.sorts();
     r.cells = fv.cells();
     const auto q = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, fv.state());

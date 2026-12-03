@@ -94,7 +94,7 @@ Run simulate(const std::string& name, int n, Motion motion, Limiter limiter = Li
         }
     }
     exec.fence();
-    r.reached = r.t >= t_end * (1 - 1e-12);
+    r.reached = fv.finite() && r.t >= t_end * (1 - 1e-12);
     mesh.update_cells();
     x = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, mesh.positions());
     c = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, mesh.centroid());

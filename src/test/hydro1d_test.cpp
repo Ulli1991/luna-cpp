@@ -510,5 +510,62 @@ int main(int argc, char* argv[]) {
         run(fv, problem.t_end, 0.4, hydro::TimeStep::arepo);
         check.expect(fv.cells() == 256 && fv.cells_added() == 0, name + ", moving: no cells added");
     }
+
+    // Non-finite state (#29): one NaN cell (and all NaN cells, where Kokkos::Min starts at DBL_MAX) stops time_step() and
+    // step_and_time_step() with dt == 0, leaves finite() false, and keeps the super-tube-v2 moving reproducer from reporting t = t_end.
+    for (const Motion motion : motions) {
+        const std::string tag = motion == Motion::moving ? "moving" : "static";
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        for (const bool all_nan : {false, true}) {
+            Mesh mesh(exec, 1.0, voronoi::Ends::walls);
+            build(mesh, points(32, 1.0, 0.0, 1));
+            FV<> fv(exec, mesh, gas, 1, hydro::Limiter::face_centroid, motion, hydro::Walls{});
+            set(fv, mesh, [&](double) { return State{1.0, 0.2, 1.0}; }, gas);
+            auto q = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, fv.state());
+            for (int i = 0; i < fv.cells(); ++i)
+                if (all_nan || i == 10) q(i, 2) = nan;
+            Kokkos::deep_copy(fv.state(), q);
+            const std::string kind = all_nan ? "all-NaN" : "one-NaN";
+            const double dt_arepo = fv.time_step(0.4, hydro::TimeStep::arepo);
+            const double dt_luna = fv.time_step(0.4, hydro::TimeStep::luna);
+            check.expect(!fv.finite() && dt_arepo == 0.0 && dt_luna == 0.0,
+                         tag + ", " + kind + " (#29): finite() is false and time_step returns 0 (" + sci(dt_arepo) + ", " + sci(dt_luna) + ")");
+        }
+        {
+            Mesh mesh(exec, 1.0, voronoi::Ends::walls);
+            build(mesh, points(32, 1.0, 0.0, 1));
+            FV<> fv(exec, mesh, gas, 1, hydro::Limiter::face_centroid, motion, hydro::Walls{});
+            set(fv, mesh, [&](double) { return State{1.0, 0.2, 1.0}; }, gas);
+            auto q = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, fv.state());
+            q(8, 0) = nan;
+            Kokkos::deep_copy(fv.state(), q);
+            const double dt_fused = fv.step_and_time_step(1e-4, 0.4);
+            check.expect(!fv.finite() && dt_fused == 0.0,
+                         tag + ", fused (#29): step_and_time_step returns 0 on a non-finite update (" + sci(dt_fused) + ")");
+        }
+    }
+    {
+        namespace pr = hydro::problems_1d;
+        const pr::Problem pb = pr::problem("super-tube-v2");
+        Mesh mesh(exec, pb.L, pb.ends);
+        build(mesh, points(512, pb.L, 0.0, 1));
+        FV<> fv(exec, mesh, hydro::Gas{pb.gamma}, 1, hydro::Limiter::face_centroid, Motion::moving, pb.walls);
+        set(fv, mesh, [&](double a, double b) {
+            const State U = pb.average(a + pb.origin, b + pb.origin);
+            return State{U[0] * (b - a), U[1] * (b - a), U[2] * (b - a)};
+        });
+        double t = 0;
+        int steps = 0;
+        while (t < pb.t_end * (1 - 1e-12) && steps < 5000) {
+            const double dt = std::min(fv.time_step(hydro::courant_moving_1d, hydro::TimeStep::arepo), pb.t_end - t);
+            if (!(dt > 1e-15 * pb.t_end)) break;
+            fv.step(dt);
+            t += dt;
+            ++steps;
+        }
+        const bool reached = fv.finite() && t >= pb.t_end * (1 - 1e-12);
+        check.expect(!reached && t < pb.t_end,
+                     "super-tube-v2 N=512 moving (#29): stops on NaN before t_end with reached=false (t = " + sci(t) + ", steps = " + std::to_string(steps) + ")");
+    }
     return check.failed() != 0;
 }
