@@ -42,7 +42,7 @@ PROBLEMS.update({
     "sound-advected": dict(kind="advected", box=(0.0, 1.0), t=1.0, gamma=G53, boundary=PERIODIC),
     "simple-wave": dict(kind="simple", amp=0.1, box=(0.0, 1.0), t=0.2, gamma=G14, boundary=PERIODIC),
 })
-# The super-hard tube (research_notes/super_tube_2026-11-10.md), the table of problems_1d.hpp: from x on, (rho, v, P), up to the next x.
+# The super-hard tube (research_notes/luna-cpp/research_notes/super_tube_2026-11-10.md), the table of problems_1d.hpp: from x on, (rho, v, P), up to the next x.
 SUPER_SEGMENTS = ((0.0, (1, 0, 1)), (6.0, (10, 0, 1)), (6.05, (1, 0, 1)), (8.05, (1, 1, 1)), (8.80, (10, 1, 1)), (8.85, (1, 1, 1)),
                   (9.60, (1, 0, 1)), (11.60, (1, 0.75, 1)), (12.10, (0.125, 0, 0.1)), (12.60, (1, 0, 1)), (14.60, (1, 0, 0.1)),
                   (15.10, (1e-3, 0, 1e-10)), (15.60, (1, 0, 1)), (17.60, (3.857143, -0.810631, 10.33333)), (18.10, (1, -3.44, 1)),
@@ -55,7 +55,7 @@ SUPER_STAGES = (("A", 0.0, 1.0), ("B", 3.0, 4.0), ("C", 6.0, 6.05), ("C2", 8.05,
                 ("F", 17.60, 18.60), ("S", 22.60, 23.20), ("G", 27.20, 28.20), ("H", 32.20, 33.20))
 PROBLEMS["super-tube"] = dict(kind="super", box=(0.0, SUPER_LENGTH), t=2.0, gamma=G14, boundary=OUTFLOW, right=REFLECTIVE)
 MACHS = ("1.2", "1.6556", "2", "3", "5", "10")
-# Stage L of the tube v2 alone (problems_1d.hpp, research_notes/stage_l_2026-11-19.md): (1, 0, 0.1) | (r, 0, 1e-7 r) at 0 on [-2, 9],
+# Stage L of the tube v2 alone (problems_1d.hpp, research_notes/luna-cpp/research_notes/stage_l_2026-11-19.md): (1, 0, 0.1) | (r, 0, 1e-7 r) at 0 on [-2, 9],
 # t = 4, exact by the bisection solver (riemann(), pressures down to 1e-16).
 STAGE_L = {"3": (1e-3, 1e-10), "6": (1e-6, 1e-13), "9": (1e-9, 1e-16)}
 for _k, (_r, _p) in STAGE_L.items():
@@ -293,7 +293,7 @@ def exact(name, a, b, eps=EPS):
     raise KeyError(name)
 
 
-# ---- The super-hard tube v2 (research_notes/super_tube_v2_2026-11-18.md) -------------------------------------------------------
+# ---- The super-hard tube v2 (research_notes/luna-cpp/research_notes/super_tube_v2_2026-11-18.md) -------------------------------------------------------
 # scripts/super_tube_layout.py v2() is the one source of the layout here; src/hydro/problems_1d.hpp holds the same numbers.
 import super_tube_layout as lay  # noqa: E402
 

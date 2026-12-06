@@ -14,7 +14,7 @@
 #define LUNA_GRID_UNROLL
 #endif
 
-// The fixed-grid MUSCL-Hancock step of LUNA (research_notes/fixed_grid_2026-11-19.md), per cell: LUNA's numerics operation for
+// The fixed-grid MUSCL-Hancock step of LUNA (research_notes/luna-cpp/research_notes/fixed_grid_2026-11-19.md), per cell: LUNA's numerics operation for
 // operation, so a build without FMA contraction gives LUNA's bits. The kernels that call cell_step() are in grid_finite_volume.hpp
 // (Kokkos) and grid_cuda.hpp (CUDA). Names follow LUNA's: slopes.py, jacobian.py, fluxes.py, conversions.py, integrators.py.
 namespace hydro::grid {

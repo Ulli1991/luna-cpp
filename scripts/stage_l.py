@@ -1,4 +1,4 @@
-"""Stage L alone (research_notes/stage_l_2026-11-19.md): a single Riemann problem to t = 4, exact at every time; luna-cpp #30.
+"""Stage L alone (research_notes/luna-cpp/research_notes/stage_l_2026-11-19.md): a single Riemann problem to t = 4, exact at every time; luna-cpp #30.
 
     python stage_l.py check                          # exact waves of the three ratios; no wave reaches a wall by t = 4
     python stage_l.py score <runs> <out>             # L1 against the exact solution, orders, the pile-up at the contact (stage_l.md, .json)

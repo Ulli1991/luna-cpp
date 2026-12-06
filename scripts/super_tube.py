@@ -1,4 +1,4 @@
-"""The super-hard 1D tube (research_notes/super_tube_2026-11-10.md): scores, positivity, budgets, and the final states as npz.
+"""The super-hard 1D tube (research_notes/luna-cpp/research_notes/super_tube_2026-11-10.md): scores, positivity, budgets, and the final states as npz.
 
     python super_tube.py check                              # no two stages of A to G meet by t = 0.1
     python super_tube.py score <runs dir> <out dir>         # L1 per stage and region, positivity, budgets: super_tube.json, .md

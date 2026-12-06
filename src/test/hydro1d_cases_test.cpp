@@ -277,7 +277,7 @@ int main(int argc, char* argv[]) {
     // luna-cpp #30, the reproducer (CTest `hydro1d_issue30`, disabled until #30 is fixed): stage L's window of the tube v2, the high state,
     // the 1e-6 slab 1 wide, then the ambient gas, 256 cells (the tube's spacing at N = 4096), moving, to t = 0.35. Once the slab is
     // squeezed between L's shock and the ambient's (t = 0.137), its ~100 generators pile into a layer about 1e-6 wide: measured
-    // 8.9 million steps to t = 0.35 (research_notes/stage_l_2026-11-19.md). The gate: t = 0.35 within 100000 steps, smallest cell > 1e-3 h.
+    // 8.9 million steps to t = 0.35 (research_notes/luna-cpp/research_notes/stage_l_2026-11-19.md). The gate: t = 0.35 within 100000 steps, smallest cell > 1e-3 h.
     if (argc > 1 && std::string(argv[1]) == "issue30") {
         const double h = pr::super_tube_v2_length / 4096;
         const Run r = simulate("super-v2-l", 256, Motion::moving, Limiter::face_centroid, 0, 0.35, true, 100000);

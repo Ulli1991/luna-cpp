@@ -1,5 +1,5 @@
 #!/bin/bash
-# The super-hard tube v2 on one A100 (research_notes/super_tube_v2_2026-11-18.md), runs given as "<series> <problem> <N> <t>":
+# The super-hard tube v2 on one A100 (research_notes/luna-cpp/research_notes/super_tube_v2_2026-11-18.md), runs given as "<series> <problem> <N> <t>":
 #   sbatch [--time=...] super_tube_v2_gpu.sh <out dir> "<series> <problem> <N> <t>" ...
 # luna: scripts/luna_1d_run.py (LUNA, read-only), HLLC, MC, CFL 0.8, FLOOR=1: LUNA's floors on; chunked with resume (a later job continues a run);
 # moving, static: build-cuda/hydro_1d [--moving] (AREPO's rule, Courant 0.4; static LUNA's at 0.8), --max-wall to the job's end

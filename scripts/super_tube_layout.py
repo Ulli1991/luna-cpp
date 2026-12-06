@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Layout and wave timing of the super-hard 1D tube: exact Riemann fronts of every interface, and when stages first meet.
 
-    python super_tube_layout.py        # v1 (research_notes/super_tube_2026-11-10.md)
-    python super_tube_layout.py v2     # v2 (research_notes/super_tube_v2_2026-11-18.md): stages, buffers, times, segment tables
+    python super_tube_layout.py        # v1 (research_notes/luna-cpp/research_notes/super_tube_2026-11-10.md)
+    python super_tube_layout.py v2     # v2 (research_notes/luna-cpp/research_notes/super_tube_v2_2026-11-18.md): stages, buffers, times, segment tables
 
 Plain Python, no numpy: scripts/problems_1d.py imports v2() for its segment table; src/hydro/problems_1d.hpp holds the same numbers.
 """

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stage L alone (research_notes/stage_l_2026-11-19.md): stage_l_run.sh <out dir> <max_s> "<series> <k> <N>" ...
+# Stage L alone (research_notes/luna-cpp/research_notes/stage_l_2026-11-19.md): stage_l_run.sh <out dir> <max_s> "<series> <k> <N>" ...
 #   series luna, static, moving; k = 3, 6, 9 (density ratio 1e3, 1e6, 1e9); runs `jobs` at once (SLURM_CPUS_PER_TASK, or 1 on a GPU).
 # static, moving: build-omp/hydro_1d (or build-cuda with BACKEND=cuda) stage-l-<k> <N> --t-end=4 --times=<TIMES>, one run writing
 #   <series>_stage-l-<k>_<N>_t<t>.npy snapshots (x, Q) and the final state; moving: AREPO's rule at 0.4, static LUNA's at 0.8.

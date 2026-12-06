@@ -3,7 +3,7 @@
     python compare_1d.py <runs dir> <out dir> [reference dir]
     python compare_1d.py ref <problem> <fine luna .npz> <reference dir>     # make ref_<problem>.npz, check it
 
-Run with LUNA's environment. Norm and T(eps), W(eps): research_notes/stage1_1d_2026-11-04.md.
+Run with LUNA's environment. Norm and T(eps), W(eps): research_notes/luna-cpp/research_notes/stage1_1d_2026-11-04.md.
 """
 import glob
 import json
@@ -263,7 +263,7 @@ def main():
 
 
 def scores(rows):
-    """The score of research_notes/accuracy_score_exploration_2026-11-04.md, S = 1 / (cost L1^x), x = (d + 1) / p, d = 1.
+    """The score of research_notes/luna-cpp/research_notes/accuracy_score_exploration_2026-11-04.md, S = 1 / (cost L1^x), x = (d + 1) / p, d = 1.
 
     Per test, series and variable: the order p fitted over the top of the ladder and the local one at its ends; then
     max / min of W L1^x and T L1^x over N, for p = 1 (x = 2), the card's choice, and p = the fitted order. W = cell updates

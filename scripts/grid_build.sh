@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds of the fixed grid (research_notes/fixed_grid_2026-11-19.md) in this worktree, on a compute node:
+# Builds of the fixed grid (research_notes/luna-cpp/research_notes/fixed_grid_2026-11-19.md) in this worktree, on a compute node:
 #   srun -p interactive -n1 -c8 --mem=32G --time=01:00:00 scripts/grid_build.sh <host|cuda|cuda-exact> [targets...]
 # host: gcc 15, Kokkos OpenMP+Serial (/u/uli/kokkos-gcc15), build-grid-host;
 # cuda: gcc 14, CUDA 13.0, Kokkos CUDA (/u/uli/kokkos-cuda), build-grid-cuda; cuda-exact: the same with LUNA_BIT_EXACT=ON.

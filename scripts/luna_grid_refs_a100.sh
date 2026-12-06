@@ -1,5 +1,5 @@
 #!/bin/bash
-# LUNA's fixed-grid references for luna-reference-solutions/luna/ (research_notes/fixed_grid_2026-11-19.md) on one A100: the full bits set
+# LUNA's fixed-grid references for luna-reference-solutions/luna/ (research_notes/luna-cpp/research_notes/fixed_grid_2026-11-19.md) on one A100: the full bits set
 # (scripts/luna_grid_bits.py full), Sedov 3D 128^3 to t_end and the 3D sound wave at amplitudes 1e-3 and 1e-6 (scripts/luna_grid_refs.py).
 #   sbatch -o <logs>/refs-%j.out scripts/luna_grid_refs_a100.sh <out dir>
 #SBATCH -J luna_refs

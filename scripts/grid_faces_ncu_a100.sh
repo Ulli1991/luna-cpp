@@ -1,6 +1,6 @@
 #!/bin/bash
 # Our faces kernel against LUNA's (Pallas kernel__1) side by side: ncu's full set on one launch of each, Sedov 3D 256^3 minmod FP64, in one
-# job on one A100 (research_notes/fixed_grid_2026-11-19.md, "Why our faces kernel is slower than LUNA's").
+# job on one A100 (research_notes/luna-cpp/research_notes/fixed_grid_2026-11-19.md, "Why our faces kernel is slower than LUNA's").
 #   sbatch --export=ALL,BIN=<dir with hydro_sedov>,OUT=<dir on /ptmp> -o <logs>/faces-ncu-%j.out scripts/grid_faces_ncu_a100.sh
 # Writes <OUT>/{ours,luna}-<job>.ncu-rep and, from them, details (all sections), the raw metrics and the instruction mix by opcode.
 #SBATCH -J faces_ncu

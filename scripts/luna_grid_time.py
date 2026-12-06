@@ -1,4 +1,4 @@
-"""LUNA's 3D step timed the way hydro_sedov --grid times luna-cpp's (research_notes/fixed_grid_2026-11-19.md).
+"""LUNA's 3D step timed the way hydro_sedov --grid times luna-cpp's (research_notes/luna-cpp/research_notes/fixed_grid_2026-11-19.md).
 
 Run with LUNA's environment on a GPU node (never the login node), outside LUNA's tree:
     PYTHONDONTWRITEBYTECODE=1 python luna_grid_time.py <N> <LIMITER> [problem=sedov|sound] [BOUNDARY=b] [floors=0|1] [x64=1|0]

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds hydro_1d for the super-hard tube v2 (research_notes/super_tube_v2_2026-11-18.md): super_tube_v2_build.sh <omp|cuda>.
+# Builds hydro_1d for the super-hard tube v2 (research_notes/luna-cpp/research_notes/super_tube_v2_2026-11-18.md): super_tube_v2_build.sh <omp|cuda>.
 # omp: Release, gcc 15, Kokkos OpenMP (/u/uli/kokkos-gcc15), -march=icelake-server, in build-omp; on a general or interactive node.
 # cuda: Release, gcc 14, CUDA 13.0, Kokkos CUDA AMPERE80 (/u/uli/kokkos-cuda), in build-cuda; on a GPU node (nvcc_wrapper).
 set -euo pipefail

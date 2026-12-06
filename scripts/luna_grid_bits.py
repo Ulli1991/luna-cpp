@@ -1,4 +1,4 @@
-"""LUNA's fixed-grid step on deterministic states: the references of luna-cpp's grid bits test (research_notes/fixed_grid_2026-11-19.md).
+"""LUNA's fixed-grid step on deterministic states: the references of luna-cpp's grid bits test (research_notes/luna-cpp/research_notes/fixed_grid_2026-11-19.md).
 
 Run with LUNA's environment on a GPU node (never the login node), outside LUNA's tree, which stays read only:
     PYTHONDONTWRITEBYTECODE=1 python luna_grid_bits.py <out dir> <ci|full> [kernel=pallas]

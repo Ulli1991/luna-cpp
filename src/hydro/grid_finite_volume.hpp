@@ -11,7 +11,7 @@
 #include <string>
 #include <utility>
 
-// The fixed-grid solver (research_notes/fixed_grid_2026-11-19.md): owns U and its primitives W on an N_x x N_y x N_z grid and steps
+// The fixed-grid solver (research_notes/luna-cpp/research_notes/fixed_grid_2026-11-19.md): owns U and its primitives W on an N_x x N_y x N_z grid and steps
 // them with grid.hpp's cell_step(), as a Kokkos kernel (also the host reference CI runs) or a CUDA kernel. Driver: refresh() once after
 // setting state(), then time_step() and step(dt) in a loop. Used by: hydro_sedov --grid, grid_test.
 namespace hydro::grid {

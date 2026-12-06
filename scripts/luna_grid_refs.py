@@ -1,4 +1,4 @@
-"""LUNA's fixed-grid final states for luna-cpp's grid accuracy checks (research_notes/fixed_grid_2026-11-19.md): Sedov 3D and the 3D
+"""LUNA's fixed-grid final states for luna-cpp's grid accuracy checks (research_notes/luna-cpp/research_notes/fixed_grid_2026-11-19.md): Sedov 3D and the 3D
 sound wave, stored in luna-reference-solutions/luna/.
 
 Run with LUNA's environment on a GPU node (never the login node), outside LUNA's tree, which stays read only:

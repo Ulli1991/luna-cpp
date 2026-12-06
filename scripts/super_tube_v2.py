@@ -1,4 +1,4 @@
-"""The super-hard tube v2 (research_notes/super_tube_v2_2026-11-18.md): scores, initial cells for other codes, figures, final states.
+"""The super-hard tube v2 (research_notes/luna-cpp/research_notes/super_tube_v2_2026-11-18.md): scores, initial cells for other codes, figures, final states.
 
     python super_tube_v2.py single <runs> <out>                 # the new stages alone at t = 0.1: L1, positivity, steps (single.md, .json)
     python super_tube_v2.py score <runs> <out>                  # the tube at t = 0.1 and 4, per stage (tube.md, .json)

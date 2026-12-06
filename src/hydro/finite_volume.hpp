@@ -107,7 +107,7 @@ public:
 
     // `layout` without re-sorts. voronoi-cpp re-sorts every 25 updates by default; the hydro keeps it off unless a caller
     // asks (--every): a re-sort costs about a step, and at 256³ moving it does not fit in 40 GB
-    // (research_notes/moving_structure_2026-11-18.md). Used by: fast_layout, the constructor, hydro_wave3d.
+    // (research_notes/luna-cpp/research_notes/moving_structure_2026-11-18.md). Used by: fast_layout, the constructor, hydro_wave3d.
     static voronoi::Layout no_resort(voronoi::Layout layout = {}) {
         layout.every = 0;
         layout.flips = 0;
@@ -1442,7 +1442,7 @@ public:
 
     // Derivatives of a step: a static mesh, order 1 (MUSCL-Hancock), the per-face loop, dt fixed, every gradient policy (double, grad32,
     // grad16). The forward is the production step (its kernels, its rows as stored); the derivative is that of the double scheme at
-    // those rows. Flux rows, Riemann solve and geometry must be double. Throws otherwise (research_notes/autodiff_l1_2026-11-19.md).
+    // those rows. Flux rows, Riemann solve and geometry must be double. Throws otherwise (research_notes/luna-cpp/research_notes/autodiff_l1_2026-11-19.md).
     // Used by: step_tangent(), step_adjoint().
     void require_derivatives(const char* what) const {
         static_assert(std::is_same_v<FluxStore, double> && std::is_same_v<typename P::riemann, double> && !Mesh::float_rows,

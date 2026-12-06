@@ -425,7 +425,7 @@ void write_state_npy(const std::string& path, const std::vector<double>& U, int 
 }
 
 // --grid: LUNA's fixed-grid Sedov (sedov3d_run.py: units on, 1e51 erg in the central 2 x 2 x 2 cells, BOUNDARY 1, CFL 0.8, MUSCL-Hancock,
-// --limiter=minmod|mc|vanleer, minmod by default as LUNA's run) with hydro::grid::GridFiniteVolume (research_notes/fixed_grid_2026-11-19.md).
+// --limiter=minmod|mc|vanleer, minmod by default as LUNA's run) with hydro::grid::GridFiniteVolume (research_notes/luna-cpp/research_notes/fixed_grid_2026-11-19.md).
 // --kernel=kokkos|cuda, --tile=x,y,z, --cfl. Each step's wall time includes the time step (one fence a step). Used by: main.
 template <class R>
 void run_grid(const Options& o, int argc, char** argv) {

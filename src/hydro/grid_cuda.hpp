@@ -1,6 +1,6 @@
 #pragma once
 
-// The fixed-grid step as hand-written CUDA kernels (research_notes/fixed_grid_2026-11-19.md): the per-cell numerics are grid.hpp's
+// The fixed-grid step as hand-written CUDA kernels (research_notes/luna-cpp/research_notes/fixed_grid_2026-11-19.md): the per-cell numerics are grid.hpp's
 // cell_step() and predictor_cell(), the same functions the Kokkos kernels call; only the launch and the block's minimum of the time step
 // differ. Built only with Kokkos's CUDA backend (nvcc_wrapper compiles every source as CUDA). Used by: GridFiniteVolume::step (Kernel::cuda).
 #if defined(KOKKOS_ENABLE_CUDA)
@@ -13,7 +13,7 @@
 #include <type_traits>
 
 // Launch bounds of step_kernel for a register sweep: -DLUNA_GRID_MIN_BLOCKS=b -DLUNA_GRID_MAX_THREADS=t caps the registers so that b
-// blocks of t threads fit an SM. Off by default (caps are measured both ways, research_notes/fixed_grid_2026-11-19.md).
+// blocks of t threads fit an SM. Off by default (caps are measured both ways, research_notes/luna-cpp/research_notes/fixed_grid_2026-11-19.md).
 #if defined(LUNA_GRID_MIN_BLOCKS)
 #define LUNA_GRID_BOUNDS __launch_bounds__(LUNA_GRID_MAX_THREADS, LUNA_GRID_MIN_BLOCKS)
 #else

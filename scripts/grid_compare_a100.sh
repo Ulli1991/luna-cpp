@@ -1,5 +1,5 @@
 #!/bin/bash
-# The head-to-head of phase 1 and of every lever (research_notes/fixed_grid_2026-11-19.md, section 9): luna-cpp's CUDA and Kokkos kernels
+# The head-to-head of phase 1 and of every lever (research_notes/luna-cpp/research_notes/fixed_grid_2026-11-19.md, section 9): luna-cpp's CUDA and Kokkos kernels
 # of one or more builds and LUNA's production step on LUNA's Sedov 3D, in one job on one A100, in alternating rounds, node and clock logged.
 #   sbatch --export=ALL,BINS="<name>=<dir with hydro_sedov> ...",EXACT=<dir: a LUNA_BIT_EXACT hydro_sedov>,OUT=<dir on /ptmp>[,NCU=1] \
 #          -o <logs>/compare-%j.out scripts/grid_compare_a100.sh

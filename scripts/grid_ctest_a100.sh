@@ -1,5 +1,5 @@
 #!/bin/bash
-# The fixed grid's A100 checks (research_notes/fixed_grid_2026-11-19.md): the CUDA build's whole ctest, grid_test in the bit-exact build
+# The fixed grid's A100 checks (research_notes/luna-cpp/research_notes/fixed_grid_2026-11-19.md): the CUDA build's whole ctest, grid_test in the bit-exact build
 # (LUNA_BIT_EXACT=ON) on the stored cases and, given FULL, on luna-reference-solutions' larger ones (luna/grid_bits).
 #   sbatch [--export=ALL,FULL=<dir of case directories>] -o <logs>/ctest-%j.out scripts/grid_ctest_a100.sh
 #SBATCH -J grid_ctest

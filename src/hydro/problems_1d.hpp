@@ -109,7 +109,7 @@ inline Problem pure_shock(double mach, const Walls& outflow) {
     return tube(1.0, 0.0, 0.5 / s, g, {rho2, v2, p2}, {1, 0, 1}, 0.1, outflow);
 }
 
-// The super-hard tube (research_notes/super_tube_2026-11-10.md): from x on, the primitives (rho, v, P), up to the next x or 33.2.
+// The super-hard tube (research_notes/luna-cpp/research_notes/super_tube_2026-11-10.md): from x on, the primitives (rho, v, P), up to the next x or 33.2.
 struct Segment {
     double x, rho, v, P;
 };
@@ -143,7 +143,7 @@ inline State<1> super_tube(double a, double b) {
     return u;
 }
 
-// The super-hard tube v2 (research_notes/super_tube_v2_2026-11-18.md): v1's stages and five more, laid out by
+// The super-hard tube v2 (research_notes/luna-cpp/research_notes/super_tube_v2_2026-11-18.md): v1's stages and five more, laid out by
 // scripts/super_tube_layout.py v2 (exact Riemann fronts; no two stages meet before t = 0.15). Gamma 1.4; open left wall, reflecting right.
 inline constexpr Segment super_tube_v2_segments[] = {
     {0.0, 1, -11.83215956619923, 1e-6},  // M: Mach 1e4 at rho = 1, P = 1e-6, running out through the open wall

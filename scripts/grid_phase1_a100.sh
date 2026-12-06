@@ -1,5 +1,5 @@
 #!/bin/bash
-# Phase 1 of the fixed grid (research_notes/fixed_grid_2026-11-19.md): the CUDA kernel, the Kokkos kernel and LUNA's production step
+# Phase 1 of the fixed grid (research_notes/luna-cpp/research_notes/fixed_grid_2026-11-19.md): the CUDA kernel, the Kokkos kernel and LUNA's production step
 # (Pallas, FP64) on LUNA's Sedov 3D, in one job on one A100, with the node and SM clock logged every second.
 #   sbatch --export=ALL,BIN=<dir with hydro_sedov>,OUT=<dir> -o <logs>/phase1-%j.out scripts/grid_phase1_a100.sh [speed|ncu|both]
 # speed: G cell updates/s, median step after warm-up, sides SIDES (default 128 256 384), limiters minmod and MC, both kernels and LUNA.

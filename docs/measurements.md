@@ -60,11 +60,11 @@ Sedov at 128³, job 31699863, HLLC (the moving numbers of this paragraph are one
 
 Moving mesh, jobs 31700850 and 31700851: 354 steps instead of 1642, L1 density error 0.058 rho0, the same numbers with the whole box moving at 500 km/s. At 256³ L1 0.034 in 288 s of GPU time (job 31702077); now 176 s (job 31925157), two passes 230 s.
 
-These L1 values are sampled at the mesh generators, which flatters a moving mesh. The field L1 (the integral of |rho_h - rho| dV) is the fair norm (research_notes/accuracy_score_exploration_2026-11-04.md). Details: research_notes/hydro_stage1_2026-10-31.md, hydro_stage3_2026-10-31.md.
+These L1 values are sampled at the mesh generators, which flatters a moving mesh. The field L1 (the integral of |rho_h - rho| dV) is the fair norm (research_notes/luna-cpp/research_notes/accuracy_score_exploration_2026-11-04.md). Details: research_notes/luna-cpp/research_notes/hydro_stage1_2026-10-31.md, hydro_stage3_2026-10-31.md.
 
-Field L1 of density, r < 1.5 R_s (one pass, two passes): 128³ 0.0629, 0.0648; 256³ 0.0369, 0.0377 (research_notes/two_pass_2026-11-05.md).
+Field L1 of density, r < 1.5 R_s (one pass, two passes): 128³ 0.0629, 0.0648; 256³ 0.0369, 0.0377 (research_notes/luna-cpp/research_notes/two_pass_2026-11-05.md).
 
-The one-pass step of the moving mesh keeps the bits it had before the two-pass default; hash in research_notes/two_pass_2026-11-05.md, which also compares cost and accuracy of the two.
+The one-pass step of the moving mesh keeps the bits it had before the two-pass default; hash in research_notes/luna-cpp/research_notes/two_pass_2026-11-05.md, which also compares cost and accuracy of the two.
 
 ### Hydro step profile and speed levers (2026-11-13)
 
@@ -101,7 +101,7 @@ The sweep is latency-bound (long-scoreboard stalls 70 % of warp slots at 22 % of
 | sweep: time-step terms folded in | sweep +22 % slower (registers) | | equal | 32271602 |
 | fluxes: launch bounds, 85 registers | no change | | equal | 32272227 |
 | per-cell fluxes and update (`--update=cell`) | fluxes 5.9 times slower | 5.7 times | equal | 32272653 |
-| reuse between passes | refuted earlier (research_notes/profile_2026-11-06.md, -2.5 %) | | | |
+| reuse between passes | refuted earlier (research_notes/luna-cpp/research_notes/profile_2026-11-06.md, -2.5 %) | | | |
 
 The kept levers change no bits (job 32319470): hashes of Q, x and volume after 50 steps at 128³ equal main's for static, moving, order 0, per-cell moving, HLL moving and `--precision=double` moving; the 3D vortex 64 files (static, moving), the 1D Sod hashes and the KH 2D 128 hashes (static ef63946b023e78a7, moving 4ec3a18a6b578ba6) are equal. The arithmetic is unchanged, so the 1D ladder, Sedov L1, vortex and KH results are main's. Moving Sedov 128³ to 1e4 yr (job 32319471): 349 steps, GPU 10.67 -> 9.97 s (-6.6 %), field L1 rho 0.06479 in both.
 
@@ -213,7 +213,7 @@ Not tried, and why: a compact per-face struct shared by both halves (the halves 
 
 ### Fused flux and update (2026-11-19)
 
-`--update=fused` (F1 of `research_notes/fused_step_2026-11-19.md`; removed by the owner, the code and its scripts are on branch `fused-step`):
+`--update=fused` (F1 of `research_notes/luna-cpp/research_notes/fused_step_2026-11-19.md`; removed by the owner, the code and its scripts are on branch `fused-step`):
 - each flux pass and its update in one kernel, one team per block of 1024 face numbers;
 - each cell is updated by the team holding its highest-numbered face, after the flags of the lower blocks it needs;
 - against `--update=face` from one binary, merged main aac2bb1 (voronoi-cpp 1741a1a, `grad16`). One A100 at 1305 MHz;
@@ -242,7 +242,7 @@ lie in lower face blocks) and the buckets 0.75 ms. Per part in the note; rows in
 
 ### Precision levers of 2026-11-19
 
-The safe precision levers of `research_notes/moving_structure_2026-11-18.md` (branch `moving-structure`), approved by the owner: one per commit on branch `precision-levers` from `pin-1741a1a` (voronoi-cpp 1741a1a), each gated on the 3D sound wave of amplitude 1e-6. One A100 40 GB at 1305 MHz (application clock, logged by every job), Sedov 3D jittered moving, HLLC. Each lever is measured against the tree before it; the trees l1b, l2b, l3b are detached builds of the branch's commits with the multiply below (the branch's own history has lever 1 with a division first, then the multiply). Logs: `/raven/u/uli/voronoi-cpp-joblogs/precision-levers/`.
+The safe precision levers of `research_notes/luna-cpp/research_notes/moving_structure_2026-11-18.md` (branch `moving-structure`), approved by the owner: one per commit on branch `precision-levers` from `pin-1741a1a` (voronoi-cpp 1741a1a), each gated on the 3D sound wave of amplitude 1e-6. One A100 40 GB at 1305 MHz (application clock, logged by every job), Sedov 3D jittered moving, HLLC. Each lever is measured against the tree before it; the trees l1b, l2b, l3b are detached builds of the branch's commits with the multiply below (the branch's own history has lever 1 with a division first, then the multiply). Logs: `/raven/u/uli/voronoi-cpp-joblogs/precision-levers/`.
 
 The levers: (1) each point's move over the step as int32 grid steps (`Steps`, 12 B a cell) instead of the quantised w (24 B), the flux passes and the drift reading the steps; (2) face centroids of a moving mesh as float relative to the owner (`Layout::float_centroids`, 12 B a face instead of 24); (3) FP16 gradient rows as the 3D default (`grad16`, 32 B a row instead of 64); (4) the sound speed and radius of a primitive row as two floats in one slot (48 B a row instead of 56).
 
@@ -316,7 +316,7 @@ Speed at 2048, 300 steps, three rounds (M cell updates/s): static 831, 935, 931;
 
 ### Hydro levers of 2026-11-18
 
-The levers of the profile of 2026-11-18 (branch `profile-2026-11-18`, `research_notes/profile_2026-11-18.md`), on branch `hydro-speed-2` from main `73f763a` (voronoi-cpp `abd3d39`). One A100 40 GB, application clock 1305 MHz (logged by every job), Sedov 3D jittered, HLLC, `grad32`, 40 steps, phase medians with `--phases` (fenced) unless a row says wall. Each row in [tried.md](tried.md). Experiments ran from one binary with the variant chosen by an environment variable (not kept), against main's binary in the same job.
+The levers of the profile of 2026-11-18 (branch `profile-2026-11-18`, `research_notes/luna-cpp/research_notes/profile_2026-11-18.md`), on branch `hydro-speed-2` from main `73f763a` (voronoi-cpp `abd3d39`). One A100 40 GB, application clock 1305 MHz (logged by every job), Sedov 3D jittered, HLLC, `grad32`, 40 steps, phase medians with `--phases` (fenced) unless a row says wall. Each row in [tried.md](tried.md). Experiments ran from one binary with the variant chosen by an environment variable (not kept), against main's binary in the same job.
 
 **Experiments, 128³, two rounds each (ms per step, medians; the rounds agree within 0.5 %).**
 
@@ -370,7 +370,7 @@ From main to 450c16f: static -5.5 % (128³) and -5.7 % (256³), moving -2.5 % an
 
 Mean |Δρ| against LUNA at t = 1.0, 1.5, 2.5, 3.0: static 4e-8, 5e-7, 5e-5, 6e-4 (its panel at t = 1.5 is white: largest difference 2e-4); moving 5e-5, 1e-4, 0.012, 0.073.
 
-Rates at N = 2048 (job 31952221), G cell updates/s: LUNA 1.78, static 0.756, moving one pass 0.414, two passes 0.322. Peak 693, 735 and 749 B/cell for ours. GPU seconds to max |e| = 0.001: LUNA 0.55, static 1.1, moving 15. Details and the comparison with LUNA at the same N: research_notes/stage2_2d_2026-11-05.md; `scripts/dim2d_a100.sh` runs the ladders, `scripts/compare_kh.py` makes the tables.
+Rates at N = 2048 (job 31952221), G cell updates/s: LUNA 1.78, static 0.756, moving one pass 0.414, two passes 0.322. Peak 693, 735 and 749 B/cell for ours. GPU seconds to max |e| = 0.001: LUNA 0.55, static 1.1, moving 15. Details and the comparison with LUNA at the same N: research_notes/luna-cpp/research_notes/stage2_2d_2026-11-05.md; `scripts/dim2d_a100.sh` runs the ladders, `scripts/compare_kh.py` makes the tables.
 
 ### 1D
 
@@ -378,7 +378,7 @@ Job 31917211 (ravg1002), A100 at 1305 MHz, Sod, HLLC, 2000 steps (200 at 2²⁴)
 
 Defaults: a static run uses Courant x V / (|v| + c) at 0.8, one launch per step that also finds the next time step (`step_and_time_step`). A moving run uses AREPO next generation's rule with its pair term at 0.4 (r = V / 2 in 1D), three launches (time step, step, order check). 3D stays at 0.3. Points are regularised as AREPO next generation does without a face angle: a drift towards the density-displaced centroid when it is more than 0.75 cell radii away.
 
-Below about 1e5 cells a step is bound by launch latency (about 60 us). Peak device memory: 144 B/cell static, 152 B/cell moving. Field accuracy on Sod, Shu-Osher and Woodward-Colella: research_notes/stage1_1d_2026-11-04.md.
+Below about 1e5 cells a step is bound by launch latency (about 60 us). Peak device memory: 144 B/cell static, 152 B/cell moving. Field accuracy on Sod, Shu-Osher and Woodward-Colella: research_notes/luna-cpp/research_notes/stage1_1d_2026-11-04.md.
 
 ## Figures
 
@@ -389,7 +389,7 @@ Made by `scripts/make_figures.py` in LUNA's figure style (`scripts/figstyle.py`)
 | `sod.png` | N = 512, t = 0.25. Job 31917206, voronoi-cpp 947946a |
 | `shu_osher.png` | N = 1024, t = 1.8. LUNA and static on [-5, 5]: job 31917208, 947946a, setup as Sod. Moving, default rule at 0.4, job 31953172, cells from the inflow wall. Reference curves: luna-reference-solutions 99a52d0, `luna/shu_osher/shu_osher_mc.npz` (LUNA b7b0d35, MC HLLC, 65536 on 8192 cells), `athenak/shu_osher/so_ppmx_rk4_16384.npz` (AthenaK c52f88f) |
 | `woodward_colella.png` | N = 2048, t = 0.038, reflecting walls, from x = 0.4. Job 31917210, 947946a, setup as Sod. Curves: luna-reference-solutions 99a52d0, `luna/woodward_colella/woodward_colella_mc.npz` (LUNA b7b0d35, MC HLLC, 65536 on 8192 cells), `athenak/woodward_colella/a9_ppmx_rk4_16384.npz` (AthenaK c52f88f) |
-| `convergence_1d.png` | `scripts/compare_1d.py`; references: exact solution on Sod, LUNA MC 2²¹ cells on Shu-Osher, LUNA MC 2²⁰ cells on Woodward-Colella. Sod: moving ahead of LUNA in rho, 2 to 13 % over it in P. Jobs 31917206, 31917210, 947946a; Shu-Osher 31953172, N the initial cells, notes in research_notes/inflow_2026-11-06.md |
+| `convergence_1d.png` | `scripts/compare_1d.py`; references: exact solution on Sod, LUNA MC 2²¹ cells on Shu-Osher, LUNA MC 2²⁰ cells on Woodward-Colella. Sod: moving ahead of LUNA in rho, 2 to 13 % over it in P. Jobs 31917206, 31917210, 947946a; Shu-Osher 31953172, N the initial cells, notes in research_notes/luna-cpp/research_notes/inflow_2026-11-06.md |
 | `time_to_target_1d.png` | GPU seconds of the stepping loop, one point per N, dotted lines the targets of the notes; LUNA's compile not counted. Sod 31917206, Shu-Osher 31953172 at 1095 MHz, Woodward-Colella 31917210 at 1305 MHz, 947946a |
 | `vortex_3d.png` | slab 10 x 10 x 2.5, nx x nx x nx/4 cells, t = 10. L1 of cell values against the exact average over each cell, v the vector. Ours: HLLC, face limiter, Courant 0.3, jitter 0.1, start from the point value at the centroid, jobs 31920446, 31922276. LUNA: MC, HLLC, Pallas, CFL 0.8, luna-reference-solutions 99a52d0 `luna/yee_vortex/yee_vortex_convergence.npz` (LUNA debcdae + uncommitted, bitwise at 60cf841). The O(h) floor is the exact averages as a piecewise-constant field against the exact field; it binds a field norm, not this measure. Moving one pass is first order; two passes reach order 2.2, then 1.5, and stay above static |
 | `kh_2d.png` | N² cells, 1305 MHz; e(t) = M / M_ref - 1 against the published reference curve of McNally, Lyra & Passy (2012), max over t <= 1.5. HLLC, FP64; LUNA MC, Pallas, CFL 0.8; ours face limiter, per-face, LUNA's rule 0.8. Jobs 31952216, 31952221 |
@@ -413,13 +413,13 @@ Hydro speed target: the moving hydro faster than the mesh, 3.1 ns per cell (0.32
 
 Roofline at 1095 MHz (luna-cpp 28a647d, voronoi-cpp 0b433f0, older than this tree): the step sits at about 1.9 flop/B, at 45 % of the sustained 1.40 TB/s and 16 % of the FP64 peak; only `update` is at the bandwidth roof, the gradient sweep is latency-bound. Bytes alone would allow 0.34 G static and 0.14 G for the whole two-pass step, which achieved 0.059 there.
 
-Kernel level (research_notes/profile_2026-11-06.md, 128³, 1095 MHz): the hydro kernels spend 61 to 98 % of their warp slots waiting for memory. Gradient sweep 0.268, fluxes 0.571, `update` 0.805 G cell updates/s static. The sweep is the slowest: 148 registers keep 17 % of its warps active.
+Kernel level (research_notes/luna-cpp/research_notes/profile_2026-11-06.md, 128³, 1095 MHz): the hydro kernels spend 61 to 98 % of their warp slots waiting for memory. Gradient sweep 0.268, fluxes 0.571, `update` 0.805 G cell updates/s static. The sweep is the slowest: 148 registers keep 17 % of its warps active.
 
-Compile-time precision options (`--precision=`, default `grad32`), against double: mixed +10 %, low +19 % on the hydro static, +4 % / +7 % on the whole moving step with one pass (research_notes/hydro_speed_2026-11-04.md).
+Compile-time precision options (`--precision=`, default `grad32`), against double: mixed +10 %, low +19 % on the hydro static, +4 % / +7 % on the whole moving step with one pass (research_notes/luna-cpp/research_notes/hydro_speed_2026-11-04.md).
 
 Moving 256³ on a 40 GB A100: two passes fit, in `grad32` (2255 B/cell, 39410 of 42405 MB in use) and in double (2319 B/cell, 40484 MB); with `--precision=mixed` they do not (2445 B/cell, about 42.6 GB needed). The double area and centroid arrays stay beside mixed's float face rows.
 
-Woodward-Colella stall: the error stops falling near N = 2¹⁵ at every Courant number tried (research_notes/stage1_1d_2026-11-04.md).
+Woodward-Colella stall: the error stops falling near N = 2¹⁵ at every Courant number tried (research_notes/luna-cpp/research_notes/stage1_1d_2026-11-04.md).
 
 ## Roadmap
 
@@ -429,6 +429,6 @@ Hydro speed so far: 0.107 to 0.152 G cell updates/s static. Estimates for the ne
 
 Scripts and modes nothing maintained uses; each line names the last commit that had it (`git show <commit>:<path>`).
 
-- `scripts/hydro_ncu_table.py` and the `ncu` mode of `scripts/hydro_speed_a100.sh`, Nsight Compute tables for research_notes/hydro_speed_2026-11-04.md (jobs 31802044-46); no number here or in the README comes from them: c12980c.
-- Modes `builds`, `accuracy`, `stream` and `repro` of `scripts/hydro_speed_a100.sh`, experiments of research_notes/hydro_speed_2026-11-04.md: c12980c.
+- `scripts/hydro_ncu_table.py` and the `ncu` mode of `scripts/hydro_speed_a100.sh`, Nsight Compute tables for research_notes/luna-cpp/research_notes/hydro_speed_2026-11-04.md (jobs 31802044-46); no number here or in the README comes from them: c12980c.
+- Modes `builds`, `accuracy`, `stream` and `repro` of `scripts/hydro_speed_a100.sh`, experiments of research_notes/luna-cpp/research_notes/hydro_speed_2026-11-04.md: c12980c.
 - Modes `library_check` (voronoi-cpp's own `scripts/bench_a100.sh` checks the library), `memory_compare`, `moving256face` and `ours128` of `scripts/hydro_a100.sh`, which no note or number names: c12980c.

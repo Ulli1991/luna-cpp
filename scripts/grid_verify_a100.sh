@@ -1,5 +1,5 @@
 #!/bin/bash
-# Like-for-like verification of the fixed grid against LUNA on one A100 node (research_notes/fixed_grid_2026-11-19.md, "Verification"):
+# Like-for-like verification of the fixed grid against LUNA on one A100 node (research_notes/luna-cpp/research_notes/fixed_grid_2026-11-19.md, "Verification"):
 # our FMA build and our bit-exact build (LUNA_BIT_EXACT, FMA off as LUNA's kernels) against LUNA's production Pallas step, FP64.
 #   sbatch [--nodelist=<node> | --exclude=<node>] --export=ALL,FMA=<dir: hydro_sedov>,EXACT=<dir: hydro_sedov>,OUT=<dir on /ptmp> \
 #          -o <logs>/verify-%j.out scripts/grid_verify_a100.sh

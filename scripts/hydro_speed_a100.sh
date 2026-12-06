@@ -1,5 +1,5 @@
 #!/bin/bash
-# Hydro speed and precision options on one A100 (research_notes/hydro_speed_2026-11-04.md). MAIN and FIX are two CUDA build directories:
+# Hydro speed and precision options on one A100 (research_notes/luna-cpp/research_notes/hydro_speed_2026-11-04.md). MAIN and FIX are two CUDA build directories:
 #   MAIN=<build> FIX=<build> sbatch --export=ALL,MAIN=...,FIX=... -p gpudev -o <logs>/speed-%j.out scripts/hydro_speed_a100.sh <out> <mode>
 # The modes are the cases below; PRECISIONS selects the options.
 #SBATCH -J hydro_speed
