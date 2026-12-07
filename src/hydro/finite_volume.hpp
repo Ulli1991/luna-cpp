@@ -43,6 +43,27 @@ struct MeshStats {
     long long stuck_steps = 0, local_repairs = 0, local_cells = 0;  // updates with stuck entries; local repairs (tet_local)
 };
 
+namespace detail {
+template <class M, class = void>
+struct has_2d_owner_bit : std::false_type {};
+template <class M>
+struct has_2d_owner_bit<M, std::void_t<decltype(std::declval<const M&>().owner_bit())>> : std::true_type {};
+
+template <class M, class V, class = void>
+struct has_permute_fence_flag : std::false_type {};
+template <class M, class V>
+struct has_permute_fence_flag<M, V, std::void_t<decltype(std::declval<M&>().permute_in_place(std::declval<const V&>(), false))>>
+    : std::true_type {};
+
+template <class M, class V>
+void permute_mesh_view(M& mesh, const V& v, bool fence) {
+    if constexpr (has_permute_fence_flag<M, V>::value)
+        mesh.permute_in_place(v, fence);
+    else
+        mesh.permute_in_place(v);
+}
+}  // namespace detail
+
 template <int D, class ExecSpace = Kokkos::DefaultExecutionSpace, class Riemann = HLLC,
           class Precision = hydro::DefaultPrecision<D>>
 class FiniteVolume {
@@ -122,9 +143,11 @@ public:
                 mesh.update_cells();
             }
         } else if constexpr (D == 2) {
-            if (owner_layout && !mesh.owner_bit()) {
-                mesh.set_owner_bit(true);
-                mesh.update_cells();
+            if constexpr (detail::has_2d_owner_bit<Mesh>::value) {
+                if (owner_layout && !mesh.owner_bit()) {
+                    mesh.set_owner_bit(true);
+                    mesh.update_cells();
+                }
             }
         }
         q_ = Cells("hydro_Q", n_);
@@ -398,7 +421,7 @@ public:
             geometry_.bit = mesh.layout().owner_bit;
             geometry_.centroid32 = mesh.face_centroid32();
         } else if constexpr (D == 2) {
-            geometry_.bit = mesh.owner_bit();
+            if constexpr (detail::has_2d_owner_bit<Mesh>::value) geometry_.bit = mesh.owner_bit();
         }
     }
 
@@ -510,7 +533,7 @@ public:
             constexpr bool exact = std::is_same_v<G, double>;
             const State Wi = primitive_row(prim, i);
             [[maybe_unused]] auto cell = hook.begin(i, Wi);  // the hook's per-cell state (NoSweepHook: empty)
-            double surface = 0, smallest_face = Kokkos::Experimental::infinity_v<double>, best_num = 0, best_den = 1;
+            double surface = 0, smallest_face = Kokkos::Experimental::infinity_v<double>, max_angle = 0, best_num = 0, best_den = 1;
             Gradient<D, G> grad;
             // The neighbours' range: W_j, or W_j - W_i in reduced precision (rounded once).
             G lo[V], hi[V];
@@ -541,13 +564,17 @@ public:
                 surface += magnitude;
                 smallest_face = Kokkos::fmin(smallest_face, magnitude);
                 if constexpr (Moving) {
-                    // Compare squared face angles via cross-multiplication so the loop executes zero sqrt and zero
-                    // division instructions per list entry (idea from Doug Rennehan's plume).
+                    // Screen clearly smaller face angles via cross-multiplication without sqrt or division, and evaluate
+                    // main's exact face_angle(magnitude) / (0.5 * sqrt(d2)) on any candidate or near-tie (0-ulp bitwise).
                     const double d2 = dot(d, d);
                     const double num = D == 3 ? magnitude : magnitude * magnitude;
-                    if (d2 > 0 && num * best_den > best_num * d2) {
-                        best_num = num;
-                        best_den = d2;
+                    if (d2 > 0 && num * best_den >= (1.0 - 1e-12) * (best_num * d2)) {
+                        const double angle = face_angle(magnitude) / (0.5 * Kokkos::sqrt(d2));
+                        if (angle > max_angle) {
+                            max_angle = angle;
+                            best_num = num;
+                            best_den = d2;
+                        }
                     }
                 }
                 if constexpr (Grad) {
@@ -579,10 +606,6 @@ public:
                 hook.solve(cell, i, tiny, any_tiny, M, grad);
             }
             if constexpr (Moving) {
-                const double max_angle = best_num > 0
-                                             ? (D == 3 ? Kokkos::sqrt(best_num * (4.0 / M_PI) / best_den)
-                                                       : Kokkos::sqrt(best_num / best_den))
-                                             : 0.0;
                 double fraction = 0;
                 if (max_angle > 0.75 * cell_max_angle_factor)
                     fraction = max_angle > cell_max_angle_factor
@@ -1157,17 +1180,28 @@ public:
                 mesh_order::gather(exec_, mesh_->permutation(), v, staged);
                 Kokkos::deep_copy(exec_, v, staged);
             };
-            mesh_->permute_in_place(q_);
-            mesh_->permute_in_place(x_);
-            mesh_->permute_in_place(w_);
+            std::size_t max_bytes =
+                std::max({q_.span() * sizeof(double), x_.span() * sizeof(double), w_.span() * sizeof(double)});
+            if (both_meshes_) {
+                max_bytes = std::max({max_bytes, old_centroid_.span() * sizeof(double), steps_.span() * sizeof(int),
+                                      prims_.w4.span() * sizeof(double), prims_.cr.span() * sizeof(double)});
+                if (prims_.w_last.data()) max_bytes = std::max(max_bytes, prims_.w_last.span() * sizeof(double));
+                if (order_ == 1) max_bytes = std::max(max_bytes, gradients_.span() * sizeof(GStore));
+                if (exponents_.data()) max_bytes = std::max(max_bytes, exponents_.span() * sizeof(std::uint32_t));
+            }
+            (void)mesh_->scratch(max_bytes);
+            detail::permute_mesh_view(*mesh_, q_, false);
+            detail::permute_mesh_view(*mesh_, x_, false);
+            detail::permute_mesh_view(*mesh_, w_, !both_meshes_);
             if (!both_meshes_) return;
-            mesh_->permute_in_place(old_centroid_);
-            mesh_->permute_in_place(steps_);
+            detail::permute_mesh_view(*mesh_, old_centroid_, false);
+            detail::permute_mesh_view(*mesh_, steps_, false);
             permute_unmanaged(prims_.w4, "hydro_prims_w4");
             if (prims_.w_last.data()) permute_unmanaged(prims_.w_last, "hydro_prims_wlast");
             permute_unmanaged(prims_.cr, "hydro_prims_cr");
             if (order_ == 1) permute_unmanaged(gradients_, "hydro_gradients");
             if (exponents_.data()) permute_unmanaged(exponents_, "hydro_exponents");
+            exec_.fence();
         }
     }
 
@@ -2115,22 +2149,26 @@ public:
         int fmax = -1, other = -1;
         bool active = false;
         KOKKOS_INLINE_FUNCTION Regularised(const Geometry& geo, int i, const State& W, double sound) : cs(sound) {
-            // Pick fmax without per-entry sqrt or division (plume squared face-angle comparison), then evaluate amax once.
+            // Screen clearly smaller face angles via cross-multiplication without per-entry division, and evaluate main's
+            // exact face_angle(mag) / (0.5 * sqrt(d2)) on any candidate or near-tie (0-ulp bitwise parity with main).
             double best_num = 0, best_den = 1;
             for (int k = geo.start(i); k < geo.start(i + 1); ++k) {
                 const int f = geo.face_at(k), j = geo.other_at(k, f, i);
                 const Vec d = geo.separation(i, j), a = geo.area_of(f);
                 const double a2 = dot(a, a), d2 = dot(d, d);
-                const double num = D == 3 ? Kokkos::sqrt(a2) : a2;
-                if (d2 > 0 && num * best_den > best_num * d2) {
-                    best_num = num;
-                    best_den = d2;
-                    fmax = f;
-                    other = j;
+                const double mag = Kokkos::sqrt(a2);
+                const double num = D == 3 ? mag : a2;
+                if (d2 > 0 && num * best_den >= (1.0 - 1e-12) * (best_num * d2)) {
+                    const double angle = face_angle(mag) / (0.5 * Kokkos::sqrt(d2));
+                    if (angle > amax) {
+                        amax = angle;
+                        best_num = num;
+                        best_den = d2;
+                        fmax = f;
+                        other = j;
+                    }
                 }
             }
-            if (fmax >= 0)
-                amax = D == 3 ? Kokkos::sqrt(best_num * (4.0 / M_PI) / best_den) : Kokkos::sqrt(best_num / best_den);
             constexpr double F = cell_max_angle_factor;
             if (amax > 0.75 * F) {
                 fraction = amax > F ? cell_shaping_speed : cell_shaping_speed * (amax - 0.75 * F) / (0.25 * F);
@@ -2653,6 +2691,7 @@ public:
         const double unit = box.step / dt;
         {
             const Geometry geo = geometry_;
+            const Prims W_prims(W);
             Kokkos::parallel_for(
                 "hydro::moving_cells_tangent_1", cells, KOKKOS_LAMBDA(int i) {
                     const State Wi = row_state(W, i), dWi = row_state(dW, i);
@@ -2670,7 +2709,7 @@ public:
                         c0(i, a) = geo.centroid(i, a);
                         dc0(i, a) = dc(i, a);
                     }
-                    const CellEntries e(geo, Prims(W), dW, i);
+                    const CellEntries e(geo, W_prims, dW, i);
                     Gradient<D> gi;
                     const Gradient<D> dgi = moving_gradient_tangent(Wi, dWi, e, FitGeometry{geo, dx, dc, dA, dxf, i}, limiter, gi);
                     for (int v = 0; v < V; ++v)
@@ -2873,6 +2912,7 @@ public:
         {
             const Geometry geo = geometry_;
             const auto x = x_;
+            const Prims W_prims(W);
             Kokkos::parallel_for(
                 "hydro::moving_cells_1", cells, KOKKOS_LAMBDA(int i) {
                     const State Wi = row_state(W, i);
@@ -2884,7 +2924,7 @@ public:
                     }
                     LimitPattern pattern;
                     Gradient<D> g0;
-                    const Gradient<D> gi = limited_gradient(Wi, CellEntries(geo, Prims(W), Rows(), i), limiter, pattern, g0);
+                    const Gradient<D> gi = limited_gradient(Wi, CellEntries(geo, W_prims, Rows(), i), limiter, pattern, g0);
                     for (int v = 0; v < V; ++v)
                         for (int a = 0; a < D; ++a) g(i, D * v + a) = gi[v][a];
                 });
@@ -2938,6 +2978,7 @@ public:
             Scalars Vb = work<Scalars>("hydro_Vbar", n_);
             // Per cell: w-hat's bar through the point velocity; g's bar through the fit (entries' bars); the own W bar;
             // and the O(1) face -> list-slot lookup table face_entry(f, owned ? 0 : 1) = k.
+            const Prims W_prims(W);
             Kokkos::parallel_for(
                 "hydro::moving_cells_adjoint_1", cells, KOKKOS_LAMBDA(int i) {
                     const State Wi = row_state(W, i);
@@ -2957,7 +2998,7 @@ public:
                         Wbar[D + 1] += c2bar * gas.gamma / Wi[0];
                         Wbar[0] -= c2bar * gas.gamma * Wi[D + 1] / (Wi[0] * Wi[0]);
                     }
-                    const CellEntries e(geo, Prims(W), Rows(), i);
+                    const CellEntries e(geo, W_prims, Rows(), i);
                     const int first = geo.start(i);
                     for (int k = first; k < geo.start(i + 1); ++k) {
                         const int f = geo.face_at(k);

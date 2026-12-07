@@ -70,10 +70,14 @@ for side in $SIDES 128; do
         read -r -a la <<< "$(luna_args $c)"
         read -r -a oa <<< "$(ours_args $c)"
         if [[ $side == 128 ]]; then  # agreement only
-            luna 128 "${la[@]}" steps=100 warm=10 ic_out="$ic" out="$OUT/luna_${c}_128.npy" >/dev/null
+            rm -f "$ic" "$OUT/luna_${c}_128.npy" "$OUT/FMA_${c}_128.npy" "$OUT/EXACT_${c}_128.npy"
+            luna 128 "${la[@]}" steps=100 warm=10 ic_out="$ic" out="$OUT/luna_${c}_128.npy" >/dev/null || exit 1
+            [[ -s "$ic" && -s "$OUT/luna_${c}_128.npy" ]] || { echo "FAIL: missing LUNA 128^3 output for $c"; exit 1; }
             for b in FMA EXACT; do
-                ours ${!b} 128 "${oa[@]}" --in="$ic" --steps=100 --warm=10 --out="$OUT/${b}_${c}_128.npy" >/dev/null
-                (module purge; module load gcc/13; "$py" "$here/grid_compare.py" "$OUT/${b}_${c}_128.npy" "$OUT/luna_${c}_128.npy" "$b vs LUNA $c 128^3")
+                ours ${!b} 128 "${oa[@]}" --in="$ic" --steps=100 --warm=10 --out="$OUT/${b}_${c}_128.npy" >/dev/null || exit 1
+                [[ -s "$OUT/${b}_${c}_128.npy" ]] || { echo "FAIL: missing $b 128^3 output for $c"; exit 1; }
+                tol="--rtol=0"; [[ $b == FMA ]] && tol="--rtol=1e-10"
+                (module purge; module load gcc/13; "$py" "$here/grid_compare.py" "$tol" "$OUT/${b}_${c}_128.npy" "$OUT/luna_${c}_128.npy" "$b vs LUNA $c 128^3") || exit 1
             done
             continue
         fi
@@ -88,14 +92,14 @@ for side in $SIDES 128; do
          cd "$OUT" && PYTHONDONTWRITEBYTECODE=1 nsys profile -t cuda --cuda-graph-trace=node -o "$base" -f true "$py" -u "$here/luna_grid_time.py" \
              $side "${la[@]}" steps=$NSTEPS warm=$WARM >"$base.log" 2>&1
          nsys stats -r cuda_gpu_kern_sum -f csv -o "$base" "$base.nsys-rep" >/dev/null 2>&1)
-        (module purge; module load gcc/13; "$py" "$here/nsys_kernel_sum.py" "${base}_cuda_gpu_kern_sum.csv" $NSTEPS $((side * side * side)) "LUNA ${side}^3 $c")
+        (module purge; module load gcc/13; "$py" "$here/nsys_kernel_sum.py" "--warm=$WARM" "${base}_cuda_gpu_kern_sum.csv" $NSTEPS $((side * side * side)) "LUNA ${side}^3 $c")
         for b in FMA EXACT; do
             base="$OUT/nsys_${b}_${c}_$side-$job"
             (module purge; module load gcc/14 cuda/13.0 hdf5-serial nsight_systems/2026
              nsys profile -t cuda -o "$base" -f true ${!b}/hydro_sedov $side grid --grid --kernel=cuda "${oa[@]}" --in="$ic" --steps=$NSTEPS --warm=$WARM \
                  >"$base.log" 2>&1
              nsys stats -r cuda_gpu_kern_sum -f csv -o "$base" "$base.nsys-rep" >/dev/null 2>&1)
-            (module purge; module load gcc/13; "$py" "$here/nsys_kernel_sum.py" "${base}_cuda_gpu_kern_sum.csv" $NSTEPS $((side * side * side)) "$b ${side}^3 $c")
+            (module purge; module load gcc/13; "$py" "$here/nsys_kernel_sum.py" "--warm=$WARM" "${base}_cuda_gpu_kern_sum.csv" $NSTEPS $((side * side * side)) "$b ${side}^3 $c")
         done
     done
 done

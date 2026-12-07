@@ -55,7 +55,7 @@ def main():
     if not x64:
         cfg = replace(cfg, enable_x64=False)
     cfg.validate()
-    if "ic_out" in extra and not os.path.exists(extra["ic_out"]):
+    if "ic_out" in extra:
         np.save(extra["ic_out"], U0)
     centre = n // 2
     print(f"luna_case: problem={problem} gamma={float(cfg.gamma)!r} L={float(cfg.Lx)!r} BOUNDARY={cfg.BOUNDARY} "

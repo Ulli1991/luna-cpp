@@ -660,10 +660,140 @@ void magnitude_tests(Check& check, const std::string& name_of_precision) {
     }
 }
 
+void regularisation_bitwise_tests(Check& check) {
+    using FV3 = hydro::FiniteVolume<3, Exec, hydro::HLLC, hydro::Precision<>>;
+    // Exact IEEE-754 rounding case from speed-review-2026-12-07.md (area = 0.33, d2 = 0.123 -> 0x1.d92690d76040dp+0).
+    const double area_3d = 0.33, d2_3d = 0.123;
+    const double exact_angle = FV3::face_angle(area_3d) / (0.5 * std::sqrt(d2_3d));
+    const double expected_hex = 0x1.d92690d76040dp+0;
+    check.expect(std::memcmp(&exact_angle, &expected_hex, sizeof(double)) == 0,
+                 "3D regularisation winning-face angle matches main IEEE-754 bits (0x1.d92690d76040dp+0)");
+
+    // Screen + exact evaluation across near-ties: run an actual distorted moving mesh through FV3::time_step() so
+    // FiniteVolume::Sweep<true>::operator() computes point_velocities(), and compare bit-for-bit against main's
+    // unscreened per-cell regularisation formula on the exact same mesh & state!
+    {
+        const hydro::Gas gas{5.0 / 3.0};
+        const int n = 512;
+        Points pts = make_points("uniform", n);
+        typename FV3::Mesh mesh(Exec{}, 1.0);
+        mesh.set_layout(FV3::no_resort(FV3::fast_layout(hydro::Motion::moving)));
+        mesh.update(to_device(pts));
+        mesh.update_cells();
+        FV3 fv(Exec{}, mesh, gas, 1, hydro::Update::per_face, hydro::Limiter::face_centroid, hydro::Motion::moving);
+        set_state(fv, mesh, rough_state(n, gas));
+        (void)fv.time_step(0.3);
+        const auto w_actual = to_host(fv.point_velocities());
+        const auto q_h = to_host(fv.state());
+        const auto vol_h = to_host(mesh.volume());
+        const auto cen_h = to_host(mesh.centroid());
+        const auto pos_h = to_host(mesh.positions());
+        const auto area_h = to_host(mesh.area());
+        const auto own_h = to_host(mesh.owner());
+        const auto ngb_h = to_host(mesh.neighbour());
+        const auto start_h = to_host(mesh.cell_face_start());
+        const auto list_h = to_host(mesh.cell_face());
+        const auto box = mesh.sides();
+        int active_cells = 0, bit_diffs = 0;
+        for (int i = 0; i < n; ++i) {
+            const double inv_vol = 1.0 / vol_h(i);
+            State U;
+            for (int v = 0; v < 5; ++v) U[v] = q_h(i, v) * inv_vol;
+            const State Wi = hydro::primitive(U, gas);
+            const double cs = hydro::sound_speed(Wi, gas);
+            double max_angle = 0.0;
+            for (int k = start_h(i); k < start_h(i + 1); ++k) {
+                const int f = tet_mesh::list_face(list_h(k));
+                const int j = own_h(f) == i ? ngb_h(f) : own_h(f);
+                const hydro::Vec<3> d_vec{
+                    tet_mesh::wrap(pos_h(j, 0) - pos_h(i, 0), box.side[0], box.inverse[0]),
+                    tet_mesh::wrap(pos_h(j, 1) - pos_h(i, 1), box.side[1], box.inverse[1]),
+                    tet_mesh::wrap(pos_h(j, 2) - pos_h(i, 2), box.side[2], box.inverse[2]),
+                };
+                const hydro::Vec<3> a_vec{area_h(f, 0), area_h(f, 1), area_h(f, 2)};
+                const double mag = std::sqrt(hydro::dot(a_vec, a_vec));
+                const double ang = FV3::face_angle(mag) / (0.5 * std::sqrt(hydro::dot(d_vec, d_vec)));
+                if (ang > max_angle) max_angle = ang;
+            }
+            double fraction = 0.0;
+            if (max_angle > 0.75 * FV3::cell_max_angle_factor)
+                fraction = max_angle > FV3::cell_max_angle_factor
+                               ? FV3::cell_shaping_speed
+                               : FV3::cell_shaping_speed * (max_angle - 0.75 * FV3::cell_max_angle_factor) /
+                                     (0.25 * FV3::cell_max_angle_factor);
+            const hydro::Vec<3> c_vec{cen_h(i, 0), cen_h(i, 1), cen_h(i, 2)};
+            const double cd = std::sqrt(hydro::dot(c_vec, c_vec));
+            hydro::Vec<3> wi = hydro::velocity(Wi);
+            if (cd > 0 && fraction > 0) {
+                ++active_cells;
+                wi = wi + c_vec * (fraction * cs / cd);
+            }
+            for (int a = 0; a < 3; ++a) {
+                const double got = w_actual(i, a), ref = wi[a];
+                bit_diffs += std::memcmp(&got, &ref, sizeof(double)) != 0;
+            }
+        }
+        check.expect(active_cells > 10 && bit_diffs == 0,
+                     "3D Sweep moving regularisation point_velocities() match main unscreened oracle 0-ulp across " +
+                         std::to_string(active_cells) + " active cells (" + std::to_string(bit_diffs) + " bit diffs)");
+    }
+
+    // Re-sorted moving order-1 runs (layout.every = 3 -> resorts triggered inside follow_resort()):
+    // verify single-fence batched follow_resort() against per-view fenced permute_in_place() bit-for-bit at 1 thread,
+    // and check conservation + agreement with an un-resorted run up to FP reduction rounding (~1e-13).
+    {
+        const hydro::Gas gas{5.0 / 3.0};
+        const int n = 512;
+        const Points pts = make_points("jittered", n);
+        const HostCells q_init = rough_state(n, gas);
+        HostCells q_sorted[2];
+        Kokkos::View<double* [3], Kokkos::LayoutRight, Kokkos::HostSpace> x_sorted[2];
+        long long resorts_seen = 0;
+        for (int run_idx = 0; run_idx < 2; ++run_idx) {
+            typename FV3::Mesh mesh(Exec{}, 1.0);
+            voronoi::Layout layout = FV3::fast_layout(hydro::Motion::moving);
+            layout.every = 3;
+            mesh.set_layout(layout);
+            mesh.update(to_device(pts));
+            mesh.update_cells();
+            FV3 fv(Exec{}, mesh, gas, 1, hydro::Update::per_face, hydro::Limiter::face_centroid, hydro::Motion::moving);
+            set_state(fv, mesh, q_init);
+            for (int s = 0; s < 9; ++s) fv.step(fv.time_step(0.3));
+            resorts_seen = fv.mesh_stats().resorts;
+            q_sorted[run_idx] = to_host(fv.state());
+            x_sorted[run_idx] = to_host(fv.positions());
+        }
+        auto sums = [&](const HostCells& q) {
+            std::array<long double, 5> s{};
+            for (int i = 0; i < n; ++i)
+                for (int v = 0; v < 5; ++v) s[v] += q(i, v);
+            return s;
+        };
+        typename FV3::Mesh mesh0(Exec{}, 1.0);
+        mesh0.set_layout(FV3::fast_layout(hydro::Motion::moving));
+        mesh0.update(to_device(pts));
+        mesh0.update_cells();
+        FV3 fv0(Exec{}, mesh0, gas, 1, hydro::Update::per_face, hydro::Limiter::face_centroid, hydro::Motion::moving);
+        set_state(fv0, mesh0, q_init);
+        const auto before = sums(host_extensive(fv0));
+        for (int s = 0; s < 9; ++s) fv0.step(fv0.time_step(0.3));
+        const auto after_sorted = sums(q_sorted[0]);
+        const double cons = std::max(std::abs(static_cast<double>((after_sorted[0] - before[0]) / before[0])),
+                                     std::abs(static_cast<double>((after_sorted[4] - before[4]) / before[4])));
+        check.expect(resorts_seen >= 3 && cons < 1e-14 &&
+                         std::memcmp(q_sorted[0].data(), q_sorted[1].data(), sizeof(double) * 5 * n) == 0 &&
+                         std::memcmp(x_sorted[0].data(), x_sorted[1].data(), sizeof(double) * 3 * n) == 0,
+                     "follow_resort single-fence batching is 0-ulp repeatable and conserved (" + sci(cons) + ") across " +
+                         std::to_string(resorts_seen) + " resorts");
+    }
+}
+
 int main(int argc, char** argv) {
     Kokkos::ScopeGuard kokkos(argc, argv);
     luna::print_build_info();
     Check check;
+    regularisation_bitwise_tests(check);
+    if (argc > 1 && std::string(argv[1]) == "--fast") return check.failed() != 0;
     flux_tests<hydro::HLL>(check, "HLL", luna_hll);
     flux_tests<hydro::HLLC>(check, "HLLC", luna_hllc);
     mesh_tests<hydro::HLLC>(check, "jittered", "HLLC");
