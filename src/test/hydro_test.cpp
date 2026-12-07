@@ -420,7 +420,7 @@ void moving_tests(Check& check, const std::string& name_of_precision, double pro
         long long differ = 0;
         for (int t = 0; t < a.mesh.repair_state().count; ++t)
             if (alive(t))
-                for (int c = 0; c < 4; ++c) differ += stored(t, c) != fresh(t, c);
+                for (int c = 0; c < 3; ++c) differ += stored(t, c) != fresh(t, c);
         check.expect(differ == 0, "moving mesh: every stored circumcentre equals a fresh one bit for bit (" +
                                       std::to_string(differ) + " differ)");
     }

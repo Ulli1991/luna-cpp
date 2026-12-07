@@ -63,11 +63,44 @@ public:
     // Whole steps of the mesh grid each point moves over a moving step (int32: exact, 12 B a cell in 3D).
     using Steps = Kokkos::View<int* [D], Kokkos::LayoutRight, Memory>;
     using Unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
-    // Per cell and step, written by primitives(): W = primitive(Q / V), the sound speed, the radius.
-    using Prims = Kokkos::View<double* [V + 2], Kokkos::LayoutRight, Memory, Unmanaged>;
+    // Per cell and step, written by primitives(): W = primitive(Q / V) split into a 32-B sector head + tail, and (c_s, r)
+    // in its own 16-B view so Sweep and FaceFlux random neighbour gathers never fetch c_s or r.
+    struct Prims {
+        Kokkos::View<double* [4], Kokkos::LayoutRight, Memory, Unmanaged> w4;
+        Kokkos::View<double*, Memory, Unmanaged> w_last;
+        Kokkos::View<double* [2], Kokkos::LayoutRight, Memory, Unmanaged> cr;
+        Prims() = default;
+        Prims(double* w4_ptr, double* last_ptr, double* cr_ptr, int n)
+            : w4(w4_ptr, n), w_last(D == 3 ? last_ptr : nullptr, D == 3 ? n : 0), cr(cr_ptr, n) {}
+        template <class Rows>
+        explicit Prims(const Rows& r, std::enable_if_t<Rows::rank == 2, int> = 0) : legacy(r.data(), r.extent(0)) {}
+        Kokkos::View<double* [V + 2], Kokkos::LayoutRight, Memory, Unmanaged> legacy{};
+        KOKKOS_INLINE_FUNCTION double& operator()(int i, int c) const {
+            if (legacy.data()) return legacy(i, c);
+            if (c < 4) return w4(i, c);
+            if constexpr (D == 3) {
+                if (c == 4) return w_last(i);
+            }
+            return cr(i, c - V);
+        }
+    };
     using Gradients = Kokkos::View<GStore* [gradient_width], Kokkos::LayoutRight, Memory, Unmanaged>;
     using Exponents = Kokkos::View<std::uint32_t*, Memory, Unmanaged>;  // FP16 gradients: one byte per group
-    using FaceFluxes = Kokkos::View<FluxStore* [V], Kokkos::LayoutRight, Memory, Unmanaged>;
+    // Per face flux split into a 32-B sector-aligned 4-column head and an optional 5th column (3D energy), eliminating
+    // 2-sector straddling on random face gathers in hydro::update.
+    struct FaceFluxes {
+        Kokkos::View<FluxStore* [4], Kokkos::LayoutRight, Memory, Unmanaged> f4;
+        Kokkos::View<FluxStore*, Memory, Unmanaged> f_last;
+        FaceFluxes() = default;
+        FaceFluxes(FluxStore* f4_ptr, FluxStore* last_ptr, int f)
+            : f4(f4_ptr, f), f_last(D == 3 ? last_ptr : nullptr, D == 3 ? f : 0) {}
+        KOKKOS_INLINE_FUNCTION FluxStore& operator()(int f, int v) const {
+            if constexpr (D == 3) {
+                if (v == 4) return f_last(f);
+            }
+            return f4(f, v);
+        }
+    };
 
     // AREPO next generation's mesh regularisation, as its Sedov examples set it (docs/design.md).
     static constexpr double cell_shaping_speed = 0.5, cell_max_angle_factor = 2.25;
@@ -86,6 +119,11 @@ public:
                 voronoi::Layout layout = fast_layout(motion, no_resort(mesh.layout()));
                 layout.float_centroids = mesh.layout().float_centroids;
                 mesh.set_layout(layout);
+                mesh.update_cells();
+            }
+        } else if constexpr (D == 2) {
+            if (owner_layout && !mesh.owner_bit()) {
+                mesh.set_owner_bit(true);
                 mesh.update_cells();
             }
         }
@@ -359,12 +397,17 @@ public:
         if constexpr (D == 3) {
             geometry_.bit = mesh.layout().owner_bit;
             geometry_.centroid32 = mesh.face_centroid32();
+        } else if constexpr (D == 2) {
+            geometry_.bit = mesh.owner_bit();
         }
     }
 
     // Sizes of the per-cell rows, each part on a 32-byte boundary. Used by: borrow_scratch(), the constructor.
     static constexpr std::size_t sectors(std::size_t bytes) { return (bytes + 31) / 32 * 32; }
-    std::size_t prim_bytes() const { return sectors(sizeof(double) * (V + 2) * static_cast<std::size_t>(n_)); }
+    std::size_t prim_w4_bytes() const { return sectors(sizeof(double) * 4 * static_cast<std::size_t>(n_)); }
+    std::size_t prim_last_bytes() const { return D == 3 ? sectors(sizeof(double) * static_cast<std::size_t>(n_)) : 0; }
+    std::size_t prim_cr_bytes() const { return sectors(sizeof(double) * 2 * static_cast<std::size_t>(n_)); }
+    std::size_t prim_bytes() const { return prim_w4_bytes() + prim_last_bytes() + prim_cr_bytes(); }
     std::size_t gradient_bytes() const { return order_ == 1 ? sizeof(GStore) * gradient_width * static_cast<std::size_t>(n_) : 0; }
     std::size_t exponent_bytes() const { return order_ == 1 && P::half ? sectors(sizeof(std::uint32_t) * static_cast<std::size_t>(n_)) : 0; }
     std::size_t cell_row_bytes() const { return prim_bytes() + gradient_bytes() + exponent_bytes(); }
@@ -383,7 +426,9 @@ public:
     void borrow_scratch() {
         // After the flux rows: |area| per face, which the sweep reads; kept while the scratch stays where it is.
         const bool per_face = update_ == Update::per_face;
-        const std::size_t row_bytes = per_face ? sectors(sizeof(FluxStore) * V * static_cast<std::size_t>(faces_)) : 0;
+        const std::size_t f4_bytes = per_face ? sectors(sizeof(FluxStore) * 4 * static_cast<std::size_t>(faces_)) : 0;
+        const std::size_t flast_bytes = per_face && D == 3 ? sectors(sizeof(FluxStore) * static_cast<std::size_t>(faces_)) : 0;
+        const std::size_t row_bytes = f4_bytes + flast_bytes;
         const std::size_t flux_bytes = row_bytes + (per_face && cache_magnitudes_ ? sizeof(double) * static_cast<std::size_t>(faces_) : 0);
         const bool held = both_meshes_;
         char* base = held ? held_.data() : scratch(cell_row_bytes() + flux_bytes);
@@ -391,11 +436,13 @@ public:
         double* magnitudes = reinterpret_cast<double*>(fluxes + row_bytes);
         if (magnitudes != magnitudes_.data() || faces_ != static_cast<int>(magnitudes_.extent(0))) magnitudes_valid_ = false;
         if (per_face && cache_magnitudes_) magnitudes_ = Magnitudes(magnitudes, faces_);
-        prims_ = Prims(reinterpret_cast<double*>(base), n_);
+        prims_ = Prims(reinterpret_cast<double*>(base), reinterpret_cast<double*>(base + prim_w4_bytes()),
+                       reinterpret_cast<double*>(base + prim_w4_bytes() + prim_last_bytes()), n_);
         base += prim_bytes();
         if (order_ == 1) gradients_ = Gradients(reinterpret_cast<GStore*>(base), n_);
         if (exponent_bytes() > 0) exponents_ = Exponents(reinterpret_cast<std::uint32_t*>(base + gradient_bytes()), n_);
-        if (update_ == Update::per_face) flux_ = FaceFluxes(reinterpret_cast<FluxStore*>(fluxes), faces_);
+        if (update_ == Update::per_face)
+            flux_ = FaceFluxes(reinterpret_cast<FluxStore*>(fluxes), reinterpret_cast<FluxStore*>(fluxes + f4_bytes), faces_);
     }
 
     // Stage 1 of a step: per-cell W, sound speed, radius into prims_. Used by: time_step(), step(); feeds sweep().
@@ -463,7 +510,7 @@ public:
             constexpr bool exact = std::is_same_v<G, double>;
             const State Wi = primitive_row(prim, i);
             [[maybe_unused]] auto cell = hook.begin(i, Wi);  // the hook's per-cell state (NoSweepHook: empty)
-            double surface = 0, smallest_face = Kokkos::Experimental::infinity_v<double>, max_angle = 0;
+            double surface = 0, smallest_face = Kokkos::Experimental::infinity_v<double>, best_num = 0, best_den = 1;
             Gradient<D, G> grad;
             // The neighbours' range: W_j, or W_j - W_i in reduced precision (rounded once).
             G lo[V], hi[V];
@@ -493,7 +540,16 @@ public:
                 const double magnitude = magnitude_of(f);
                 surface += magnitude;
                 smallest_face = Kokkos::fmin(smallest_face, magnitude);
-                if constexpr (Moving) max_angle = Kokkos::fmax(max_angle, face_angle(magnitude) / (0.5 * Kokkos::sqrt(dot(d, d))));
+                if constexpr (Moving) {
+                    // Compare squared face angles via cross-multiplication so the loop executes zero sqrt and zero
+                    // division instructions per list entry (idea from Doug Rennehan's plume).
+                    const double d2 = dot(d, d);
+                    const double num = D == 3 ? magnitude : magnitude * magnitude;
+                    if (d2 > 0 && num * best_den > best_num * d2) {
+                        best_num = num;
+                        best_den = d2;
+                    }
+                }
                 if constexpr (Grad) {
                     G X[U];
                     const Vec between = d + geo.row(geo.centroid, j) - centroid;
@@ -523,6 +579,10 @@ public:
                 hook.solve(cell, i, tiny, any_tiny, M, grad);
             }
             if constexpr (Moving) {
+                const double max_angle = best_num > 0
+                                             ? (D == 3 ? Kokkos::sqrt(best_num * (4.0 / M_PI) / best_den)
+                                                       : Kokkos::sqrt(best_num / best_den))
+                                             : 0.0;
                 double fraction = 0;
                 if (max_angle > 0.75 * cell_max_angle_factor)
                     fraction = max_angle > cell_max_angle_factor
@@ -1013,12 +1073,16 @@ public:
             Loc(face_best));
         // The rows of the limiting cell and of the limiting face's two cells, and their distance from the box centre.
         auto describe = [&](int i) {
-            const auto row = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, Kokkos::subview(prims_, i, Kokkos::ALL));
+            double row[V + 2];
+            for (int c = 0; c < V + 2; ++c) {
+                Kokkos::View<double, Memory, Unmanaged> src(&prims_(i, c));
+                Kokkos::deep_copy(row[c], src);
+            }
             const auto x = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, Kokkos::subview(geometry_.positions, i, Kokkos::ALL));
             Vec vel{}, wi{};
             double r2 = 0;
             for (int a = 0; a < D; ++a) {
-                vel[a] = row(1 + a);
+                vel[a] = row[1 + a];
                 const double d = x(a) - 0.5 * geometry_.box.side[a];
                 r2 += d * d;
             }
@@ -1027,8 +1091,8 @@ public:
                 for (int a = 0; a < D; ++a) wi[a] = w(a);
             }
             const Vec rel = vel - wi;
-            std::printf(" [cell %d r=%.4g rho=%.4g P=%.4g |v|=%.4g |v-w|=%.4g c=%.4g radius=%.4g]", i, std::sqrt(r2), row(0), row(D + 1),
-                        std::sqrt(dot(vel, vel)), std::sqrt(dot(rel, rel)), row(V), row(V + 1));
+            std::printf(" [cell %d r=%.4g rho=%.4g P=%.4g |v|=%.4g |v-w|=%.4g c=%.4g radius=%.4g]", i, std::sqrt(r2), row[0], row[D + 1],
+                        std::sqrt(dot(vel, vel)), std::sqrt(dot(rel, rel)), row[V], row[V + 1]);
         };
         std::printf("dt_trace: step=%lld dt=%.6g cell_min=%.6g", ++traced_steps_, dt, cell_best.val);
         describe(cell_best.loc);
@@ -1040,27 +1104,22 @@ public:
         std::printf("\n");
     }
 
-    // The points drift by dt * w and stay in the box; the mesh is updated. Used by: step(), step_moving().
+    // The points drift by dt * w and stay in the box (already snapped to t^{n+1} in keep_centroids when both_meshes_);
+    // the mesh is updated. Used by: step(), step_moving().
     void move(double dt, Timings* timings) {
         const auto x = x_;
         const auto w = w_;
-        const auto steps = steps_;
         const exact_predicates::BoxN<D> box = mesh_->sides();
-        const bool on_grid = both_meshes_;
         magnitudes_valid_ = false;
-        Kokkos::parallel_for(
-            "hydro::drift", Kokkos::RangePolicy<ExecSpace>(exec_, 0, n_), KOKKOS_LAMBDA(int i) {
-                for (int a = 0; a < D; ++a) {
-                    if (on_grid) {  // whole grid steps, as step_moving() set them
-                        const long long k = static_cast<long long>(Kokkos::round(x(i, a) * box.per_step)) + steps(i, a);
-                        const long long p = box.period[a];
-                        x(i, a) = static_cast<double>(((k % p) + p) % p) * box.step;
-                        continue;
+        if (!both_meshes_) {
+            Kokkos::parallel_for(
+                "hydro::drift", Kokkos::RangePolicy<ExecSpace>(exec_, 0, n_), KOKKOS_LAMBDA(int i) {
+                    for (int a = 0; a < D; ++a) {
+                        const double moved = x(i, a) + dt * w(i, a);
+                        x(i, a) = moved - box.side[a] * Kokkos::floor(moved / box.side[a]);
                     }
-                    const double moved = x(i, a) + dt * w(i, a);
-                    x(i, a) = moved - box.side[a] * Kokkos::floor(moved / box.side[a]);
-                }
-            });
+                });
+        }
         phase_end(timings, &Timings::drift);
         geometry_ = {};  // no reference to what the update may reallocate
         const voronoi::Report report = mesh_->update(x_);
@@ -1080,26 +1139,35 @@ public:
         refresh();
     }
 
-    // The mesh renumbered its cells (voronoi::Layout): every per-cell array that outlives the update follows. Used by: move().
+    // The mesh renumbered its cells (voronoi::Layout): every per-cell array that outlives the update follows in place
+    // through mesh_->scratch(), with zero temporary device allocations so 256^3 fits inside 40 GB. Used by: move().
     void follow_resort() {
         if constexpr (D == 3) {
-            mesh_->permute(q_);
-            mesh_->permute(x_);
-            mesh_->permute(w_);
-            if (!both_meshes_) return;
-            mesh_->permute(old_centroid_);
-            mesh_->permute(steps_);
-            // Pass 2 reads pass 1's cell rows (in held_) by cell: each gathered back from a copy.
-            auto carry = [&](const auto& rows) {
-                using Rows = std::decay_t<decltype(rows)>;
-                Kokkos::View<typename Rows::data_type, typename Rows::array_layout, Memory> copy(
-                    Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("hydro_rows_copy")), rows.layout());
-                Kokkos::deep_copy(exec_, copy, rows);
-                mesh_->permute(copy, rows);
+            auto permute_unmanaged = [&](const auto& v, const char* label) {
+                using VType = std::decay_t<decltype(v)>;
+                using Value = typename VType::non_const_value_type;
+                using Managed = Kokkos::View<typename VType::non_const_data_type, typename VType::array_layout, Memory>;
+                auto room = mesh_->scratch(v.span() * sizeof(Value));
+                VType staged(reinterpret_cast<Value*>(room.data()), v.layout());
+                Managed own;
+                if (room.extent(0) < v.span() * sizeof(Value)) {
+                    own = Managed(Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string(label)), v.layout());
+                    staged = VType(own.data(), v.layout());
+                }
+                mesh_order::gather(exec_, mesh_->permutation(), v, staged);
+                Kokkos::deep_copy(exec_, v, staged);
             };
-            carry(prims_);
-            if (order_ == 1) carry(gradients_);
-            if (exponents_.data()) carry(exponents_);
+            mesh_->permute_in_place(q_);
+            mesh_->permute_in_place(x_);
+            mesh_->permute_in_place(w_);
+            if (!both_meshes_) return;
+            mesh_->permute_in_place(old_centroid_);
+            mesh_->permute_in_place(steps_);
+            permute_unmanaged(prims_.w4, "hydro_prims_w4");
+            if (prims_.w_last.data()) permute_unmanaged(prims_.w_last, "hydro_prims_wlast");
+            permute_unmanaged(prims_.cr, "hydro_prims_cr");
+            if (order_ == 1) permute_unmanaged(gradients_, "hydro_gradients");
+            if (exponents_.data()) permute_unmanaged(exponents_, "hydro_exponents");
         }
     }
 
@@ -1242,11 +1310,13 @@ public:
                 return detail::to_lab(make_state<D>([&](int v) { return static_cast<double>(F[v]); }), wf);
             }
         }
-        // fallbacks_o, fallbacks_j: the sides of owner and neighbour that took the cell's state. Used by: apply().
-        KOKKOS_INLINE_FUNCTION State operator()(int f, int& fallbacks_o, int& fallbacks_j) const {
+        // fallbacks_o, fallbacks_j: the sides of owner and neighbour that took the cell's state; sets area_mag = |A|.
+        // Used by: apply().
+        KOKKOS_INLINE_FUNCTION State operator()(int f, int& fallbacks_o, int& fallbacks_j, double& area_mag) const {
             const int o = geo.owner_of(f), j = geo.neighbour_of(f);
             const Vec a = geo.area_of(f);
             const double magnitude = Kokkos::sqrt(dot(a, a));
+            area_mag = magnitude;
             if (magnitude == 0) return State{};  // cospherical or cocircular corners (an exact lattice): no normal, no flux
             Vec wf{};
             if constexpr (Moving) wf = face_velocity(f, o, j, geo.row(w, o), geo.row(w, j));
@@ -1263,6 +1333,10 @@ public:
             for (int v = 0; v < V; ++v) F[v] *= magnitude;
             return F;
         }
+        KOKKOS_INLINE_FUNCTION State operator()(int f, int& fallbacks_o, int& fallbacks_j) const {
+            double area_mag = 0;
+            return (*this)(f, fallbacks_o, fallbacks_j, area_mag);
+        }
     };
 
     // The fluxes of a moving step: first on the mesh of t^n with W^n + g (x_f^n - c^n); second on t^n+1 with W^n advanced a whole step.
@@ -1272,6 +1346,7 @@ public:
         Points old_centroid;
         Steps steps;          // grid steps of each point over the step (int32, half the bytes of w)
         double unit = 0;      // the velocity of one grid step per step: grid step / dt, divided once
+        Kokkos::View<const double*, Memory> cached_mag{};  // Pass 1: |area| already valid on t^n from the last Pass 2
 
         // The point velocity of cell i: its grid steps times the unit (one multiply; a division per component cost 7 %).
         KOKKOS_INLINE_FUNCTION Vec velocity(int i) const {
@@ -1294,20 +1369,23 @@ public:
                 return W;
             }
         }
-        KOKKOS_INLINE_FUNCTION State operator()(int f, int& fallbacks_o, int& fallbacks_j) const {
+        KOKKOS_INLINE_FUNCTION State operator()(int f, int& fallbacks_o, int& fallbacks_j, double& area_mag) const {
             const int o = this->geo.owner_of(f), j = this->geo.neighbour_of(f);
             const Vec a = this->geo.area_of(f);
             double magnitude, inv_magnitude;
             if constexpr (LUNA_FLUX_LEVER == 2) {  // |A| and 1 / |A| from one estimate and a Newton step
                 const double a2 = dot(a, a);
+                area_mag = 0;
                 if (a2 == 0) return State{};
                 inv_magnitude = fast::rsqrt(a2);
                 magnitude = a2 * inv_magnitude;
             } else {
-                magnitude = Kokkos::sqrt(dot(a, a));
+                magnitude = (!Second && cached_mag.data()) ? cached_mag(f) : Kokkos::sqrt(dot(a, a));
+                area_mag = magnitude;
                 if (magnitude == 0) return State{};
                 inv_magnitude = 1.0 / magnitude;
             }
+            area_mag = magnitude;
             const Vec wf = this->face_velocity(f, o, j, velocity(o), velocity(j));
             const State L = pass_side(o, this->geo.face_offset(f, o), fallbacks_o);
             const State R = pass_side(j, this->geo.face_offset(f, j), fallbacks_j);
@@ -1318,6 +1396,10 @@ public:
                 F = this->solve(L, R, a * inv_magnitude, wf, this->gas);
             for (int v = 0; v < V; ++v) F[v] *= magnitude;
             return F;
+        }
+        KOKKOS_INLINE_FUNCTION State operator()(int f, int& fallbacks_o, int& fallbacks_j) const {
+            double area_mag = 0;
+            return (*this)(f, fallbacks_o, fallbacks_j, area_mag);
         }
     };
 
@@ -1332,21 +1414,33 @@ public:
         const auto w = w_;
         const auto steps = steps_;
         const exact_predicates::BoxN<D> box = mesh_->sides();
-        // The points go to the grid the mesh snaps them to, and their move becomes whole grid steps over dt (#23); the fluxes
-        // take w = steps · grid step / dt (MovingFlux::velocity), w_ keeps the sweep's velocities.
+        // The points go to the grid the mesh snaps them to, and their move becomes whole grid steps over dt (#23); Pass 1
+        // reads geometry_.positions (mesh_->positions()), so x_ advances straight to k1 * box.step here without a separate
+        // hydro::drift launch (((k0 + delta(k0, k1)) mod p) == k1 for every k0, k1 in [0, p)).
         Kokkos::parallel_for(
             "hydro::keep_centroids", Kokkos::RangePolicy<ExecSpace>(exec_, 0, n_), KOKKOS_LAMBDA(int i) {
                 for (int a = 0; a < D; ++a) {
                     old(i, a) = geo.centroid(i, a);
                     const int k0 = exact_predicates::snap(x(i, a), box, a), k1 = exact_predicates::snap(x(i, a) + dt * w(i, a), box, a);
-                    x(i, a) = static_cast<double>(k0) * box.step;
+                    x(i, a) = static_cast<double>(k1) * box.step;
                     steps(i, a) = exact_predicates::delta(k0, k1, box.period[a]);
                 }
             });
-        apply<1>(MovingFlux<false>{{q_, prims_, gradients_, exponents_, w_, geometry_, gas_, 0.0}, old_centroid_, steps_, box.step / dt}, 0.5 * dt, timings);
+        apply<1>(MovingFlux<false>{{q_, prims_, gradients_, exponents_, w_, geometry_, gas_, 0.0},
+                                   old_centroid_,
+                                   steps_,
+                                   box.step / dt,
+                                   magnitudes_valid_ ? Kokkos::View<const double*, Memory>(magnitudes_)
+                                                     : Kokkos::View<const double*, Memory>()},
+                 0.5 * dt, timings);
         move(dt, timings);
         borrow_scratch();
-        apply<1>(MovingFlux<true>{{q_, prims_, gradients_, exponents_, w_, geometry_, gas_, 2 * dt}, old_centroid_, steps_, box.step / dt}, 0.5 * dt, timings, 1);
+        apply<1>(MovingFlux<true>{{q_, prims_, gradients_, exponents_, w_, geometry_, gas_, 2 * dt},
+                                  old_centroid_,
+                                  steps_,
+                                  box.step / dt,
+                                  {}},
+                 0.5 * dt, timings, 1);
     }
 
     // Picks the Moving instantiation. Used by: step().
@@ -1406,13 +1500,11 @@ public:
         // One face's flux row (and |area| for the next sweep), and one cell's update in list order.
         const auto flux_body = KOKKOS_LAMBDA(int f, long long& count) {
             int fallbacks = 0;
-            const State value = flux(f, fallbacks, fallbacks);
+            double area_mag = 0;
+            const State value = flux(f, fallbacks, fallbacks, area_mag);
             count += fallbacks;
             for (int v = 0; v < V; ++v) F(f, v) = static_cast<FluxStore>(value[v]);
-            if (keep) {
-                const Vec a = geo.area_of(f);
-                mag(f) = Kokkos::sqrt(dot(a, a));
-            }
+            if (keep) mag(f) = area_mag;
         };
         const auto update_body = KOKKOS_LAMBDA(int i) {
             State sum{};
@@ -2023,16 +2115,22 @@ public:
         int fmax = -1, other = -1;
         bool active = false;
         KOKKOS_INLINE_FUNCTION Regularised(const Geometry& geo, int i, const State& W, double sound) : cs(sound) {
+            // Pick fmax without per-entry sqrt or division (plume squared face-angle comparison), then evaluate amax once.
+            double best_num = 0, best_den = 1;
             for (int k = geo.start(i); k < geo.start(i + 1); ++k) {
                 const int f = geo.face_at(k), j = geo.other_at(k, f, i);
                 const Vec d = geo.separation(i, j), a = geo.area_of(f);
-                const double angle = face_angle(Kokkos::sqrt(dot(a, a))) / (0.5 * Kokkos::sqrt(dot(d, d)));
-                if (angle > amax) {
-                    amax = angle;
+                const double a2 = dot(a, a), d2 = dot(d, d);
+                const double num = D == 3 ? Kokkos::sqrt(a2) : a2;
+                if (d2 > 0 && num * best_den > best_num * d2) {
+                    best_num = num;
+                    best_den = d2;
                     fmax = f;
                     other = j;
                 }
             }
+            if (fmax >= 0)
+                amax = D == 3 ? Kokkos::sqrt(best_num * (4.0 / M_PI) / best_den) : Kokkos::sqrt(best_num / best_den);
             constexpr double F = cell_max_angle_factor;
             if (amax > 0.75 * F) {
                 fraction = amax > F ? cell_shaping_speed : cell_shaping_speed * (amax - 0.75 * F) / (0.25 * F);
@@ -2835,8 +2933,11 @@ public:
             Rows entry_bar = work<Rows>("hydro_entry_bar", entries, E);
             Points angle_Abar = work<Points>("hydro_angle_Abar", n_), angle_dbar = work<Points>("hydro_angle_dbar", n_);
             Kokkos::View<int*, Memory> fmax = work<Kokkos::View<int*, Memory>>("hydro_fmax", n_);
+            Kokkos::View<int* [2], Kokkos::LayoutRight, Memory> face_entry =
+                work<Kokkos::View<int* [2], Kokkos::LayoutRight, Memory>>("hydro_face_entry", faces_);
             Scalars Vb = work<Scalars>("hydro_Vbar", n_);
-            // Per cell: w-hat's bar through the point velocity; g's bar through the fit (entries' bars); the own W bar.
+            // Per cell: w-hat's bar through the point velocity; g's bar through the fit (entries' bars); the own W bar;
+            // and the O(1) face -> list-slot lookup table face_entry(f, owned ? 0 : 1) = k.
             Kokkos::parallel_for(
                 "hydro::moving_cells_adjoint_1", cells, KOKKOS_LAMBDA(int i) {
                     const State Wi = row_state(W, i);
@@ -2858,6 +2959,10 @@ public:
                     }
                     const CellEntries e(geo, Prims(W), Rows(), i);
                     const int first = geo.start(i);
+                    for (int k = first; k < geo.start(i + 1); ++k) {
+                        const int f = geo.face_at(k);
+                        face_entry(f, geo.owned_at(k, f, i) ? 0 : 1) = k;
+                    }
                     const GradientAdjoint out = moving_gradient_adjoint(Wi, e, limiter, gradient_row(gb, i), [&](int k, Vec bb, double wb, Vec ob) {
                         for (int a = 0; a < D; ++a) {
                             entry_bar(first + k, V + a) = bb[a];
@@ -2880,7 +2985,7 @@ public:
                     Vec cbar = geo.row(cb, i), xsum = geo.row(angle_dbar, i) * -1.0;
                     for (int k = geo.start(i); k < geo.start(i + 1); ++k) {
                         const int f = geo.face_at(k), j = geo.other_at(k, f, i), o = geo.owner_of(f);
-                        const int kj = entry_of(geo, j, f);
+                        const int kj = face_entry(f, o == i ? 1 : 0);
                         for (int v = 0; v < V; ++v) Wbar[v] += entry_bar(kj, v);
                         const Vec bb_own = make_vec<D>([&](int a) { return entry_bar(k, V + a); });
                         const Vec bb_j = make_vec<D>([&](int a) { return entry_bar(kj, V + a); });
@@ -2912,7 +3017,7 @@ public:
             Kokkos::parallel_for(
                 "hydro::moving_faces_bar_1", Kokkos::RangePolicy<ExecSpace>(exec_, 0, faces_), KOKKOS_LAMBDA(int f) {
                     const int o = geo.owner_of(f), j = geo.neighbour_of(f);
-                    const int ko = entry_of(geo, o, f), kj = entry_of(geo, j, f);
+                    const int ko = face_entry(f, 0), kj = face_entry(f, 1);
                     const Vec a = geo.area_of(f);
                     const double mag = Kokkos::sqrt(dot(a, a));
                     const double wbar = mag > 0 ? (entry_bar(ko, V + 2 * D) + entry_bar(kj, V + 2 * D)) / mag : 0.0;
