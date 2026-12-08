@@ -62,10 +62,9 @@ public:
         }
         p_ = make_params(gamma, dx, o.cfl, o.limiter, o.floors, o.smallr, o.smallc, o.allow_first_order);
         cells_ = static_cast<long>(n_[0]) * n_[1] * n_[2];
-        // LUNA's FUSED_TILE, or with split its SPLIT_TILE faces tile (3D split 1 x 2 x 64, 128 threads: 1.38x the 256 of 1 x 4 x 64
-        // at 256^3, job 32819613). Ceiling tile counts `(n + t - 1) / t` with masked out-of-range threads give full 128-thread warp
-        // occupancy and shared z-face reuse on arbitrary/odd grid extents (e.g. 255^3: 131,072 blocks instead of 16,581,375 1-thread
-        // blocks), at zero cost when t divides n; a host runs one cell a team unless o.tile is set.
+        // LUNA's FUSED_TILE, or with split its SPLIT_TILE faces tile (3D split 1 x 2 x 64, 128 threads: 1.38x the 256 of 1 x 4 x 64 at 256^3,
+        // job 32819613). Tile counts round up, (n + t - 1) / t, and threads past the grid edge are masked, so an odd extent keeps full
+        // blocks (255^3: 131,072 blocks, not 16,581,375 of one thread); a host runs one cell a team unless o.tile is set.
         const int fused[3][3] = {{64, 1, 1}, {4, 32, 1}, {1, 4, 64}}, faces[3][3] = {{256, 1, 1}, {2, 64, 1}, {1, 2, 64}};
         const int (&caps)[3][3] = o.split ? faces : fused;
         for (int a = 0; a < 3; ++a) {
