@@ -98,21 +98,7 @@ public:
     };
     using Gradients = Kokkos::View<GStore* [gradient_width], Kokkos::LayoutRight, Memory, Unmanaged>;
     using Exponents = Kokkos::View<std::uint32_t*, Memory, Unmanaged>;  // FP16 gradients: one byte per group
-    // Per face flux split into a 32-B sector-aligned 4-column head and an optional 5th column (3D energy), eliminating
-    // 2-sector straddling on random face gathers in hydro::update.
-    struct FaceFluxes {
-        Kokkos::View<FluxStore* [4], Kokkos::LayoutRight, Memory, Unmanaged> f4;
-        Kokkos::View<FluxStore*, Memory, Unmanaged> f_last;
-        FaceFluxes() = default;
-        FaceFluxes(FluxStore* f4_ptr, FluxStore* last_ptr, int f)
-            : f4(f4_ptr, f), f_last(D == 3 ? last_ptr : nullptr, D == 3 ? f : 0) {}
-        KOKKOS_INLINE_FUNCTION FluxStore& operator()(int f, int v) const {
-            if constexpr (D == 3) {
-                if (v == 4) return f_last(f);
-            }
-            return f4(f, v);
-        }
-    };
+    using FaceFluxes = Kokkos::View<FluxStore* [V], Kokkos::LayoutRight, Memory, Unmanaged>;
 
     // AREPO next generation's mesh regularisation, as its Sedov examples set it (docs/design.md).
     static constexpr double cell_shaping_speed = 0.5, cell_max_angle_factor = 2.25;
@@ -440,9 +426,7 @@ public:
     void borrow_scratch() {
         // After the flux rows: |area| per face, which the sweep reads; kept while the scratch stays where it is.
         const bool per_face = update_ == Update::per_face;
-        const std::size_t f4_bytes = per_face ? sectors(sizeof(FluxStore) * 4 * static_cast<std::size_t>(faces_)) : 0;
-        const std::size_t flast_bytes = per_face && D == 3 ? sectors(sizeof(FluxStore) * static_cast<std::size_t>(faces_)) : 0;
-        const std::size_t row_bytes = f4_bytes + flast_bytes;
+        const std::size_t row_bytes = per_face ? sectors(sizeof(FluxStore) * V * static_cast<std::size_t>(faces_)) : 0;
         const std::size_t flux_bytes = row_bytes + (per_face && cache_magnitudes_ ? sizeof(double) * static_cast<std::size_t>(faces_) : 0);
         const bool held = both_meshes_;
         char* base = held ? held_.data() : scratch(cell_row_bytes() + flux_bytes);
@@ -455,8 +439,7 @@ public:
         base += prim_bytes();
         if (order_ == 1) gradients_ = Gradients(reinterpret_cast<GStore*>(base), n_);
         if (exponent_bytes() > 0) exponents_ = Exponents(reinterpret_cast<std::uint32_t*>(base + gradient_bytes()), n_);
-        if (update_ == Update::per_face)
-            flux_ = FaceFluxes(reinterpret_cast<FluxStore*>(fluxes), reinterpret_cast<FluxStore*>(fluxes + f4_bytes), faces_);
+        if (update_ == Update::per_face) flux_ = FaceFluxes(reinterpret_cast<FluxStore*>(fluxes), faces_);
     }
 
     // Stage 1 of a step: per-cell W, sound speed, radius into prims_. Used by: time_step(), step(); feeds sweep().
