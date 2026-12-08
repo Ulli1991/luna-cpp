@@ -585,6 +585,7 @@ void run_precision(const Options& o, const Points& points) {
     if constexpr (std::is_same_v<R, hydro::HLLC>) {
         if (p == "grad32") return run<hydro::Grad32, R>(o, points);
         if (p == "grad16") return run<Precision<double, Half>, R>(o, points);
+        if (p == "grad16f") return run<Precision<double, Half, float>, R>(o, points);
         if (p == "riemann32") return run<Precision<double, float, double, float>, R>(o, points);
         if (p == "single") return run<Precision<double, float, float, float>, R>(o, points);
         if (p == "mixed") return run<Precision<float, float, float>, R>(o, points);
