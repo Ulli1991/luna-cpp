@@ -963,7 +963,8 @@ def fig_sedov_mesh():
     save(fig, "sedov3d_mesh")
 
 
-SCAN_1GPU = os.path.join(HERE, "..", "docs", "data", "scan_1gpu_33201632.csv")  # one A100, docs/measurements.md ("1-GPU scan")
+SCAN_1GPU = os.path.join(HERE, "..", "docs", "data", "scan_1gpu_a132c60.csv")  # one A100, luna-cpp a132c60; README "Speed"
+GRID_SCALING = os.path.join(HERE, "..", "docs", "data", "grid_scaling_a132c60.csv")  # fixed grid and LUNA, 32^3 to 512^3
 
 
 def scan_1gpu():
@@ -988,7 +989,7 @@ def fig_throughput():
     scan = scan_1gpu()
     sides = sorted({s for v in scan.values() for s in v})
     fig, (top, low) = plt.subplots(2, 1, figsize=(WIDTH, FIGSIZE[1] * 1.45), sharex=True, gridspec_kw=dict(height_ratios=(3, 1.25), hspace=0))
-    curves = ((("grid", "FP64"), "C3", "-", "P", "fixed grid (FP64)"), (("luna", "FP64"), LUNA_C, "-", "o", "LUNA (Pallas, FP64)"),
+    curves = ((("grid", "FP64"), "C3", "-", "P", "fixed grid (FP64, minmod)"), (("luna", "FP64"), LUNA_C, "-", "o", "LUNA (Pallas, FP64, minmod)"),
               (("static", "double"), STATIC_C, "-", "s", "static Voronoi mesh (FP64)"),
               (("static", "grad16"), STATIC_C, "--", "s", "static, default grad16"),
               (("moving", "double"), MOVING_C, "-", "D", "moving Voronoi mesh, whole step (FP64)"),
@@ -1036,6 +1037,44 @@ def fig_throughput_precision():
     axes[1, 0].set_ylabel("peak GB")
     axes[0, 0].legend(loc="lower right", ncol=2, fontsize=LABEL, columnspacing=1.2)
     save(fig, "throughput_precision")
+
+
+def fig_grid_scaling():
+    """The fixed grid against LUNA FP64 on one A100, 32^3 to 512^3: whole step (solid) and kernel time only (dotted) for
+    minmod, whole step for MC; below, the bit-exact build over LUNA. From LUNA's initial state, alternating rounds."""
+    rows = defaultdict(dict)
+    for r in csv.DictReader(open(GRID_SCALING)):
+        rows[r["commit"], r["build"], r["limiter"]][int(r["size"])] = (float(r["gps"]), float(r["kernel_gps"]) if r["kernel_gps"] else None)
+    sides = sorted({s for v in rows.values() for s in v})
+    curves = ((("-", "pallas-fp64"), LUNA_C, "o", "LUNA (Pallas, FP64)"), (("a132c60", "bit-exact"), "C3", "P", "luna-cpp, bit-exact (LUNA's bits)"),
+              (("a132c60", "fma"), "C1", "s", "luna-cpp, default build (FMA)"), (("e882e46", "bit-exact"), "0.55", "x", "luna-cpp e882e46, bit-exact"))
+    fig, axes = plt.subplots(2, 2, figsize=(WIDTH, FIGSIZE[1] * 1.45), sharex=True, sharey="row", gridspec_kw=dict(height_ratios=(3, 1.25), hspace=0, wspace=0))
+    for column, lim in enumerate(("minmod", "mc")):
+        top, low = axes[0, column], axes[1, column]
+        for (commit, build), color, marker, label in curves:
+            data = rows.get((commit, build, lim), {})
+            have = sorted(data)
+            lw = LW if commit != "e882e46" else 1.2
+            top.loglog([s ** 3 for s in have], [data[s][0] for s in have], color=color, marker=marker, lw=lw, ms=MS, label=label)
+            kern = [s for s in have if data[s][1]]
+            if kern and build in ("pallas-fp64", "bit-exact") and commit != "e882e46":
+                top.loglog([s ** 3 for s in kern], [data[s][1] for s in kern], color=color, ls=":", lw=1.2)
+        luna = rows[("-", "pallas-fp64", lim)]
+        exact = rows[("a132c60", "bit-exact", lim)]
+        both = [s for s in sides if s in luna and s in exact]
+        low.semilogx([s ** 3 for s in both], [exact[s][0] / luna[s][0] for s in both], color="C3", marker="P", lw=LW, ms=MS)
+        low.axhline(1, color="0.6", lw=0.8, ls=":")
+        corner(top, f"Sedov 3D, {'minmod' if lim == 'minmod' else 'MC'}", 0.03, 0.95)
+        low.set_xlabel("cells")
+        low.set_xticks([s ** 3 for s in sides], [f"${s}^3$" for s in sides])
+        low.minorticks_off()
+    axes[0, 0].set_ylim(0.08, 4)
+    axes[1, 0].set_ylim(0, 5.5)
+    axes[0, 0].set_ylabel("G cell updates/s")
+    axes[1, 0].set_ylabel("bit-exact / LUNA")
+    handles = axes[0, 0].get_legend_handles_labels()[0] + [plt.Line2D([], [], color="0.3", ls=":", lw=1.2, label="kernel time only")]
+    axes[0, 1].legend(handles=handles, loc="lower right", fontsize=LABEL, ncol=1)
+    save(fig, "grid_scaling")
 
 
 def dims_log(dim):
@@ -1514,7 +1553,7 @@ def fig_grid():
 
 FIGURES = {"sod": fig_sod, "shu_osher": fig_shu_osher, "woodward_colella": fig_woodward_colella, "convergence_1d": fig_convergence,
            "time_to_target_1d": fig_time, "vortex_3d": fig_vortex, "kh_2d": fig_kh, "kh_2d_density": fig_kh_density, "sedov_3d": fig_sedov, "throughput_scaling": fig_throughput,
-           "sedov3d_shock": fig_sedov_shock, "sedov3d_radial": fig_sedov_radial, "kh_2d_mesh": fig_kh_mesh, "kh_2d_evolution": fig_kh_evolution, "sedov3d_mesh": fig_sedov_mesh, "throughput_precision": fig_throughput_precision, "throughput_dimensions": fig_throughput_dims,
+           "sedov3d_shock": fig_sedov_shock, "sedov3d_radial": fig_sedov_radial, "kh_2d_mesh": fig_kh_mesh, "kh_2d_evolution": fig_kh_evolution, "sedov3d_mesh": fig_sedov_mesh, "throughput_precision": fig_throughput_precision, "grid_scaling": fig_grid_scaling, "throughput_dimensions": fig_throughput_dims,
            "ladder_1d": fig_ladder, "hard_1d": fig_hard, "grid_1d": fig_grid, "titarev_toro": fig_titarev_toro,
            "toro_5": fig_toro5, "toro_2": fig_toro2, "leblanc": fig_leblanc, "noh": fig_noh, "sound_right": fig_sound,
            "super_tube_t01": fig_super_early, "super_tube_t2": fig_super_end,
