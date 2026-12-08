@@ -74,7 +74,7 @@ std::vector<double> cell_averages(const Mesh& mesh, const std::function<double(d
     for (int i = 0; i < mesh.particles(); ++i) {
         double sum = 0, total = 0;
         for (int k = start(i); k < start(i + 1); ++k) {
-            const int e = list(k), o = owner(e);
+            const int e = tet_mesh::list_face(list(k)), o = owner(e);
             // The face's end points relative to generator i.
             double cx = centroid(e, 0), cy = centroid(e, 1);
             if (o != i)

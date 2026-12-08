@@ -22,6 +22,7 @@
 #include <type_traits>
 #include <unordered_map>
 #ifdef KOKKOS_ENABLE_CUDA
+#include <cuda_profiler_api.h>
 #include <cuda_runtime_api.h>
 #endif
 
@@ -507,11 +508,22 @@ void run_grid(const Options& o, int argc, char** argv) {
               << " limiter=" << limiter << " riemann=" << o.riemann << " cfl=" << go.cfl << " boundary=" << boundary << " floors=" << go.floors << " first_order=" << go.allow_first_order << " t_end=" << t_end
               << " setup_s=" << timer.seconds() << "\n";
     std::vector<double> wall_ms;
+    const std::size_t warm_req = std::stoul(flag(argc, argv, "--warm", "10"));
+    const bool cuda_prof = flag(argc, argv, "--cuda-profile", "") == "1";
+    bool prof_active = false;
+    long long profiled_steps = 0;
     double t = 0;
     long long steps = 0;
     Kokkos::Timer wall;
     double dt = fv.time_step();
     while (t < t_end && (o.max_steps == 0 || steps < o.max_steps)) {
+        if (cuda_prof && !prof_active && static_cast<std::size_t>(steps) >= warm_req) {
+#ifdef KOKKOS_ENABLE_CUDA
+            (void)cudaDeviceSynchronize();
+            (void)cudaProfilerStart();
+#endif
+            prof_active = true;
+        }
         Kokkos::Timer step_timer;
         if (t + dt > t_end) dt = t_end - t;
         fv.step(dt);
@@ -519,19 +531,26 @@ void run_grid(const Options& o, int argc, char** argv) {
         dt = fv.time_step();  // fences: the step is done
         wall_ms.push_back(step_timer.seconds() * 1e3);
         ++steps;
+        if (prof_active) ++profiled_steps;
         if (!(dt > 0)) {
             std::cout << "grid: stopped at step " << steps << ", t=" << t << ": dt=" << dt << "\n";
             break;
         }
     }
+    if (prof_active) {
+#ifdef KOKKOS_ENABLE_CUDA
+        (void)cudaDeviceSynchronize();
+        (void)cudaProfilerStop();
+#endif
+    }
     const double wall_s = wall.seconds();
     const std::array<double, 5> after = sums();
     // The median after --warm warm-up steps (default 10, as scripts/luna_grid_time.py).
-    const std::size_t skip = std::min<std::size_t>(wall_ms.size() - 1, std::stoul(flag(argc, argv, "--warm", "10")));
+    const std::size_t skip = wall_ms.empty() ? 0 : std::min<std::size_t>(wall_ms.size() - 1, warm_req);
     const std::vector<double> warm(wall_ms.begin() + static_cast<long>(skip), wall_ms.end());
-    const double ms = median(warm);
+    const double ms = warm.empty() ? 0.0 : median(warm);
     const double cells = static_cast<double>(fv.cells());
-    std::cout << "run: grid=1 kernel=" << kernel << " split=" << go.split << " specialise=" << go.specialise << " bounded=" << go.bounded << " steps=" << steps << " t=" << t << " wall_s=" << wall_s << " step_wall_ms_median=" << ms
+    std::cout << "run: grid=1 kernel=" << kernel << " split=" << go.split << " specialise=" << go.specialise << " bounded=" << go.bounded << " steps=" << steps << " profiled_steps=" << profiled_steps << " t=" << t << " wall_s=" << wall_s << " step_wall_ms_median=" << ms
               << " G_cell_updates_per_s=" << cells / (ms * 1e-3) / 1e9 << " ns_per_cell=" << ms * 1e6 / cells << "\n";
     std::cout << "conservation: mass=" << (after[0] - before[0]) / before[0] << " energy=" << (after[4] - before[4]) / before[4]
               << " momentum=(" << after[1] - before[1] << "," << after[2] - before[2] << "," << after[3] - before[3] << ")\n";

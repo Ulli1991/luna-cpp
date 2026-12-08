@@ -1302,15 +1302,22 @@ void geometry_test_2d(Check& check, int nx) {
     // A direction in whole grid steps (up to 1e4: 1e-5 of the box, 3e-4 of a cell).
     typename GD::Points dx("dx", n), dc("dc", n), dA("dA", faces), dxf("dxf", faces);
     typename GD::Scalars dV("dV", n);
-    auto hdx = Kokkos::create_mirror_view(dx);
+    // Own host copies (create_mirror allocates also on a host backend): the translation block below writes dx and
+    // the outputs again, and a mirror view of the same memory would then hold the translation's values.
+    auto hdx = Kokkos::create_mirror(Kokkos::HostSpace{}, dx);
     for (int i = 0; i < n; ++i)
         for (int a = 0; a < 2; ++a) hdx(i, a) = std::round(1e3 * unit(rng)) * box.step;
     Kokkos::deep_copy(dx, hdx);
     ref.tangent(dx, dV, dc, dA, dxf);
-    const auto tV = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, dV);
-    const auto tc = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, dc);
-    const auto tA = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, dA);
-    const auto txf = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, dxf);
+    auto own_copy = [](const auto& v) {
+        auto h = Kokkos::create_mirror(Kokkos::HostSpace{}, v);
+        Kokkos::deep_copy(h, v);
+        return h;
+    };
+    const auto tV = own_copy(dV);
+    const auto tc = own_copy(dc);
+    const auto tA = own_copy(dA);
+    const auto txf = own_copy(dxf);
     auto moved = [&](double s) {
         Kokkos::View<double* [2], Exec::memory_space> y("y", n);
         auto h = Kokkos::create_mirror_view(y);

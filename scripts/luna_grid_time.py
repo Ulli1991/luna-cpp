@@ -55,8 +55,27 @@ def main():
     if not x64:
         cfg = replace(cfg, enable_x64=False)
     cfg.validate()
-    if "ic_out" in extra and not os.path.exists(extra["ic_out"]):
-        np.save(extra["ic_out"], U0)
+    if "ic_out" in extra:
+        ic_path = extra["ic_out"]
+        if not os.path.exists(ic_path):
+            tmp_ic = f"{ic_path}.tmp.{os.getpid()}"
+            with open(tmp_ic, "wb") as f_ic:
+                np.save(f_ic, U0)
+            os.replace(tmp_ic, ic_path)
+    if extra.get("ic_only", "0") == "1":
+        return
+    cuda_prof = extra.get("cuda_profile", "0") == "1"
+    cudart = None
+    if cuda_prof:
+        import ctypes
+        for lib in ("libcudart.so", "libcudart.so.12", "libcudart.so.13"):
+            try:
+                cudart = ctypes.CDLL(lib)
+                break
+            except OSError:
+                pass
+        if cudart is None:
+            sys.exit("luna_grid_time.py: cuda_profile=1 requested, but libcudart.so could not be loaded")
     centre = n // 2
     print(f"luna_case: problem={problem} gamma={float(cfg.gamma)!r} L={float(cfg.Lx)!r} BOUNDARY={cfg.BOUNDARY} "
           f"floors={int(cfg.preserve_face_states)} x64={int(x64)}", flush=True)
@@ -66,16 +85,27 @@ def main():
     compute_dt, step, sharding = create_solver_distributed(cfg, GridParams.from_config(cfg), Mesh(devs, ("x", "y", "z")))
     U = jax.device_put(jnp.asarray(U0, dtype=jnp.float64 if x64 else jnp.float32), sharding)
     walls, dts = [], []
+    prof_active = False
+    profiled_steps = 0
     for s in range(steps):
+        if cuda_prof and not prof_active and s >= warm:
+            cudart.cudaDeviceSynchronize()
+            cudart.cudaProfilerStart()
+            prof_active = True
         t0 = time.perf_counter()
         dt = compute_dt(U)
         U = jax.block_until_ready(step(U, dt))
         walls.append(time.perf_counter() - t0)
         dts.append(float(dt))
+        if prof_active:
+            profiled_steps += 1
+    if prof_active:
+        cudart.cudaDeviceSynchronize()
+        cudart.cudaProfilerStop()
     ms = 1e3 * float(np.median(walls[warm:]))
     cells = n ** 3
     print(f"luna_run: n={n} problem={problem} LIMITER={limiter} BOUNDARY={cfg.BOUNDARY} floors={int(cfg.preserve_face_states)} "
-          f"x64={int(x64)} kernel={hydro_kernel_name(cfg)} steps={steps} warm={warm} step_wall_ms_median={ms:.4f} "
+          f"x64={int(x64)} kernel={hydro_kernel_name(cfg)} steps={steps} warm={warm} profiled_steps={profiled_steps} step_wall_ms_median={ms:.4f} "
           f"G_cell_updates_per_s={cells / (ms * 1e-3) / 1e9:.4f} ns_per_cell={ms * 1e6 / cells:.4f} dt_first={dts[0]!r} dt_last={dts[-1]!r} "
           f"nan={int(np.isnan(np.asarray(U)).sum())}", flush=True)
     if "out" in extra:

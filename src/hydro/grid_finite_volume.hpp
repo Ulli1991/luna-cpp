@@ -62,16 +62,19 @@ public:
         }
         p_ = make_params(gamma, dx, o.cfl, o.limiter, o.floors, o.smallr, o.smallc, o.allow_first_order);
         cells_ = static_cast<long>(n_[0]) * n_[1] * n_[2];
-        // LUNA's FUSED_TILE, or with split its SPLIT_TILE faces tile (Pallas tile_for: the largest power of two up to the cap that divides the
-        // extent; 3D split 1 x 2 x 64, 128 threads: 1.38x the 256 of 1 x 4 x 64 at 256^3, job 32819613); a host runs one cell a team.
+        // LUNA's FUSED_TILE, or with split its SPLIT_TILE faces tile (3D split 1 x 2 x 64, 128 threads: 1.38x the 256 of 1 x 4 x 64 at 256^3,
+        // job 32819613). Tile counts round up, (n + t - 1) / t, and threads past the grid edge are masked, so an odd extent keeps full
+        // blocks (255^3: 131,072 blocks, not 16,581,375 of one thread); a host runs one cell a team unless o.tile is set.
         const int fused[3][3] = {{64, 1, 1}, {4, 32, 1}, {1, 4, 64}}, faces[3][3] = {{256, 1, 1}, {2, 64, 1}, {1, 2, 64}};
         const int (&caps)[3][3] = o.split ? faces : fused;
         for (int a = 0; a < 3; ++a) {
             int t = 1;
             const int cap = o.tile[a] > 0 ? o.tile[a] : device ? caps[D - 1][a] : 1;
-            while (t * 2 <= cap && n_[a] % (t * 2) == 0) t *= 2;
+            if (a < D) {
+                while (t * 2 <= cap && t < n_[a]) t *= 2;
+            }
             tile_[a] = t;
-            tiles_[a] = n_[a] / t;
+            tiles_[a] = (n_[a] + t - 1) / t;
         }
         if (tile_[0] * tile_[1] * tile_[2] > 1024) throw std::invalid_argument("GridFiniteVolume: more than 1024 cells in a tile");
 #if !defined(KOKKOS_ENABLE_CUDA)
@@ -152,7 +155,13 @@ public:
             from_key_ = true;
 #endif
         } else {
-            const Teams teams(exec_, tiles_[0] * tiles_[1] * tiles_[2], tile_[0] * tile_[1] * tile_[2]);
+            const int league = tiles_[0] * tiles_[1] * tiles_[2], tile_cells = tile_[0] * tile_[1] * tile_[2];
+            int team_size = tile_cells;
+            if constexpr (!device) {
+                const Teams probe(exec_, league, Kokkos::AUTO);
+                team_size = std::min(tile_cells, probe.team_size_max(StepTeam<true>{W, H, a, p_, dt, {tile_[0], tile_[1], tile_[2]}, {tiles_[0], tiles_[1], tiles_[2]}}, Kokkos::ParallelReduceTag{}));
+            }
+            const Teams teams(exec_, league, std::max(1, team_size));
             if (o_.split) {
                 const Params p = p_;
                 const double h = 0.5 * dt;
@@ -193,8 +202,10 @@ public:
                 Kokkos::TeamThreadRange(m, tile[0] * tile[1] * tile[2]),
                 [&](int t, double& low) {
                     const int k = tz * tile[2] + t % tile[2], j = ty * tile[1] + (t / tile[2]) % tile[1], i = tx * tile[0] + t / (tile[2] * tile[1]);
-                    const double cell = cell_step<D, Riemann, Split>(W, a, i, j, k, p, dt, H);
-                    if (cell < low) low = cell;
+                    if (i < W.n[0] && j < W.n[1] && k < W.n[2]) {
+                        const double cell = cell_step<D, Riemann, Split>(W, a, i, j, k, p, dt, H);
+                        if (cell < low) low = cell;
+                    }
                 },
                 Kokkos::Min<double>(tile_low));
             Kokkos::single(Kokkos::PerTeam(m), [&] {

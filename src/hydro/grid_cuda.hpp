@@ -59,15 +59,17 @@ __device__ inline void step_body(Field<D> W, HalfField<D> H, Arrays a, Params p,
     const int r = static_cast<int>(blockIdx.x), t = static_cast<int>(threadIdx.x);
     const int tz = r % tiles.z, ty = (r / tiles.z) % tiles.y, tx = r / (tiles.z * tiles.y);
     const int k = tz * tile.z + t % tile.z, j = ty * tile.y + (t / tile.z) % tile.y, i = tx * tile.x + t / (tile.z * tile.y);
-    const double low = block_min(cell_step<D, Riemann, Split>(W, a, i, j, k, p, dt, H));
+    const double cell = (i < W.n[0] && j < W.n[1] && k < W.n[2]) ? cell_step<D, Riemann, Split>(W, a, i, j, k, p, dt, H)
+                                                                 : Kokkos::Experimental::infinity_v<double>;
+    const double low = block_min(cell);
     if (t == 0) atomicMin(key, static_cast<unsigned long long>(order_key(low)));
 }
 template <int D, class Riemann, bool Split, class S = Fixed<>>
 __global__ void LUNA_GRID_BOUNDS step_kernel(Field<D> W, HalfField<D> H, Arrays a, Params p, double dt, int3 tile, int3 tiles, unsigned long long* key) {
     step_body<D, Riemann, Split, S>(W, H, a, p, dt, tile, tiles, key);
 }
-// The specialised faces pass with registers capped for 4 blocks of 128 threads per SM (lever 8: 142 -> 128 registers, 24 B of stack,
-// 16 warps); blocks of at most 128 threads. Used by: split_cuda() (Launch::bounded).
+// The specialised faces pass with registers capped for 4 blocks of <= 128 threads per SM; threads past the grid edge are masked.
+// Used by: split_cuda() (Launch::bounded).
 template <int D, class Riemann, class S>
 __global__ void __launch_bounds__(128, 4) faces_kernel_128x4(Field<D> W, HalfField<D> H, Arrays a, Params p, double dt, int3 tile, int3 tiles,
                                                              unsigned long long* key) {
@@ -156,7 +158,9 @@ void step_cuda(cudaStream_t stream, const Field<D>& W, const HalfField<D>& H, bo
     (void)specialise;
     return split_cuda<D, Riemann, Fixed<>>(l);
 #else
-    if (!specialise || p.allow_first_order) return split_cuda<D, Riemann, Fixed<>>(l);
+    if (!specialise) return split_cuda<D, Riemann, Fixed<>>(l);
+    if (p.allow_first_order)
+        return p.floors ? split_cuda_limiter<D, Riemann, 3>(l) : split_cuda_limiter<D, Riemann, 2>(l);
     if (p.floors) return split_cuda_limiter<D, Riemann, 1>(l);
     return split_cuda_limiter<D, Riemann, 0>(l);
 #endif

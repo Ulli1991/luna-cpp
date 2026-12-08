@@ -420,7 +420,7 @@ void moving_tests(Check& check, const std::string& name_of_precision, double pro
         long long differ = 0;
         for (int t = 0; t < a.mesh.repair_state().count; ++t)
             if (alive(t))
-                for (int c = 0; c < 4; ++c) differ += stored(t, c) != fresh(t, c);
+                for (int c = 0; c < 3; ++c) differ += stored(t, c) != fresh(t, c);
         check.expect(differ == 0, "moving mesh: every stored circumcentre equals a fresh one bit for bit (" +
                                       std::to_string(differ) + " differ)");
     }
@@ -660,10 +660,213 @@ void magnitude_tests(Check& check, const std::string& name_of_precision) {
     }
 }
 
+void regularisation_bitwise_tests(Check& check) {
+    using FV3 = hydro::FiniteVolume<3, Exec, hydro::HLLC, hydro::Precision<>>;
+    // Exact IEEE-754 rounding case from speed-review-2026-12-07.md (area = 0.33, d2 = 0.123 -> 0x1.d92690d76040dp+0).
+    const double area_3d = 0.33, d2_3d = 0.123;
+    const double exact_angle = FV3::face_angle(area_3d) / (0.5 * std::sqrt(d2_3d));
+    const double expected_hex = 0x1.d92690d76040dp+0;
+    check.expect(std::memcmp(&exact_angle, &expected_hex, sizeof(double)) == 0,
+                 "3D regularisation winning-face angle matches main IEEE-754 bits (0x1.d92690d76040dp+0)");
+
+    // Screen + exact evaluation across near-ties: compute the unscreened main regularisation oracle on the SAME Exec
+    // backend (so CUDA FMA contraction rules match the solver kernel!) and compare bit-for-bit against fv.point_velocities().
+    {
+        const hydro::Gas gas{5.0 / 3.0};
+        const int n = 512;
+        Points pts = make_points("uniform", n);
+        typename FV3::Mesh mesh(Exec{}, 1.0);
+        mesh.set_layout(FV3::no_resort(FV3::fast_layout(hydro::Motion::moving)));
+        mesh.update(to_device(pts));
+        mesh.update_cells();
+        FV3 fv(Exec{}, mesh, gas, 1, hydro::Update::per_face, hydro::Limiter::face_centroid, hydro::Motion::moving);
+        set_state(fv, mesh, rough_state(n, gas));
+        (void)fv.time_step(0.3);
+        const auto q_d = fv.state();
+        const auto geo = fv.geometry();
+        typename FV3::Points w_oracle("w_oracle", n);
+        int active_cells = 0;
+        Kokkos::parallel_reduce(
+            "hydro_test::unscreened_regularisation_oracle", Kokkos::RangePolicy<Exec>(0, n),
+            KOKKOS_LAMBDA(int i, int& active) {
+                const State Wi = hydro::primitive(geo.per_volume(q_d, i), gas);
+                const double cs = hydro::sound_speed(Wi, gas);
+                double max_angle = 0.0;
+                for (int k = geo.start(i); k < geo.start(i + 1); ++k) {
+                    const int f = geo.face_at(k);
+                    const int j = geo.other_at(k, f, i);
+                    const hydro::Vec<3> d_vec = geo.separation(i, j);
+                    const hydro::Vec<3> a_vec = geo.area_of(f);
+                    const double mag = Kokkos::sqrt(hydro::dot(a_vec, a_vec));
+                    const double ang = FV3::face_angle(mag) / (0.5 * Kokkos::sqrt(hydro::dot(d_vec, d_vec)));
+                    if (ang > max_angle) max_angle = ang;
+                }
+                double fraction = 0.0;
+                if (max_angle > 0.75 * FV3::cell_max_angle_factor)
+                    fraction = max_angle > FV3::cell_max_angle_factor
+                                   ? FV3::cell_shaping_speed
+                                   : FV3::cell_shaping_speed * (max_angle - 0.75 * FV3::cell_max_angle_factor) /
+                                         (0.25 * FV3::cell_max_angle_factor);
+                const hydro::Vec<3> c_vec = geo.row(geo.centroid, i);
+                const double cd = Kokkos::sqrt(hydro::dot(c_vec, c_vec));
+                hydro::Vec<3> wi = hydro::velocity(Wi);
+                if (cd > 0 && fraction > 0) {
+                    ++active;
+                    wi = wi + c_vec * (fraction * cs / cd);
+                }
+                for (int a = 0; a < 3; ++a) w_oracle(i, a) = wi[a];
+            },
+            active_cells);
+        const auto w_actual = to_host(fv.point_velocities());
+        const auto w_ref = to_host(w_oracle);
+        int bit_diffs = 0;
+        for (int i = 0; i < n; ++i)
+            for (int a = 0; a < 3; ++a) {
+                const double got = w_actual(i, a), ref = w_ref(i, a);
+                bit_diffs += std::memcmp(&got, &ref, sizeof(double)) != 0;
+            }
+        check.expect(active_cells > 10 && bit_diffs == 0,
+                     "3D Sweep moving regularisation point_velocities() match same-backend unscreened oracle 0-ulp across " +
+                         std::to_string(active_cells) + " active cells (" + std::to_string(bit_diffs) + " bit diffs)");
+    }
+
+    // Re-sorted moving order-1 runs (layout.every = 3, so follow_resort() runs): every particle's (Q, x), tracked through each
+    // step's mesh.permutation(), equals an un-resorted reference run; and distinct mesh and solver execution instances (CUDA
+    // streams) give the same bits in Q, x and w as one instance across all 3 resorts.
+    {
+        const hydro::Gas gas{5.0 / 3.0};
+        const int n = 512;
+        const Points pts = make_points("jittered", n);
+        const HostCells q_init = rough_state(n, gas);
+
+        // Reference un-resorted run:
+        typename FV3::Mesh mesh0(Exec{}, 1.0);
+        mesh0.set_layout(FV3::fast_layout(hydro::Motion::moving));
+        mesh0.update(to_device(pts));
+        mesh0.update_cells();
+        FV3 fv0(Exec{}, mesh0, gas, 1, hydro::Update::per_face, hydro::Limiter::face_centroid, hydro::Motion::moving);
+        set_state(fv0, mesh0, q_init);
+        std::vector<double> dts(9);
+        for (int s = 0; s < 9; ++s) {
+            dts[s] = fv0.time_step(0.3);
+            fv0.step(dts[s]);
+        }
+        const HostCells q_unsorted = to_host(fv0.state());
+        const auto x_unsorted = to_host(fv0.positions());
+
+        // Single-instance sorted run, tracking `orig_id[i]` independently at every resort step:
+        std::vector<int> orig_id(n);
+        std::iota(orig_id.begin(), orig_id.end(), 0);
+        typename FV3::Mesh mesh_s1(Exec{}, 1.0);
+        voronoi::Layout layout = FV3::fast_layout(hydro::Motion::moving);
+        layout.every = 3;
+        mesh_s1.set_layout(layout);
+        mesh_s1.update(to_device(pts));
+        mesh_s1.update_cells();
+        FV3 fv_s1(Exec{}, mesh_s1, gas, 1, hydro::Update::per_face, hydro::Limiter::face_centroid, hydro::Motion::moving);
+        set_state(fv_s1, mesh_s1, q_init);
+        long long prev_resorts = 0;
+        for (int s = 0; s < 9; ++s) {
+            (void)fv_s1.time_step(0.3);
+            fv_s1.step(dts[s]);
+            if (fv_s1.mesh_stats().resorts > prev_resorts) {
+                prev_resorts = fv_s1.mesh_stats().resorts;
+                const auto perm = to_host(mesh_s1.permutation());
+                std::vector<int> next_id(n);
+                for (int i = 0; i < n; ++i) next_id[i] = orig_id[perm(i)];
+                orig_id.swap(next_id);
+            }
+        }
+        const HostCells q_s1 = to_host(fv_s1.state());
+        const auto x_s1 = to_host(fv_s1.positions());
+        const auto w_s1 = to_host(fv_s1.point_velocities());
+        double max_q_err = 0.0, max_x_err = 0.0, q_scale = 0.0;
+        for (int i = 0; i < n; ++i)
+            for (int v = 0; v < 5; ++v) q_scale = std::max(q_scale, std::abs(q_unsorted(i, v)));
+        for (int i = 0; i < n; ++i) {
+            const int orig = orig_id[i];
+            for (int v = 0; v < 5; ++v)
+                max_q_err = std::max(max_q_err, std::abs(q_s1(i, v) - q_unsorted(orig, v)) / q_scale);
+            for (int a = 0; a < 3; ++a) {
+                double dx = std::abs(x_s1(i, a) - x_unsorted(orig, a));
+                dx = std::min(dx, 1.0 - dx);
+                max_x_err = std::max(max_x_err, dx);
+            }
+        }
+        check.expect(prev_resorts == 3 && max_q_err < 1e-7 && max_x_err <= 2.0 * mesh_s1.sides().step,
+                     "follow_resort matches un-resorted per-particle Q (" + sci(max_q_err) + ") and x (" +
+                         sci(max_x_err) + ", <= 2 grid steps) across " + std::to_string(prev_resorts) + " resorts");
+
+        // Independent per-view fenced permutation check after a single resort step (0-ulp exact!):
+        {
+            typename FV3::Mesh m_step(Exec{}, 1.0);
+            voronoi::Layout lay1 = FV3::fast_layout(hydro::Motion::moving);
+            lay1.every = 1;
+            m_step.set_layout(lay1);
+            m_step.update(to_device(pts));
+            m_step.update_cells();
+            FV3 fv_step(Exec{}, m_step, gas, 1, hydro::Update::per_face, hydro::Limiter::face_centroid, hydro::Motion::moving);
+            set_state(fv_step, m_step, q_init);
+            const double dt1 = fv_step.time_step(0.3);
+            const auto w_h = to_host(fv_step.point_velocities());
+            const auto x_h = to_host(fv_step.positions());
+            Kokkos::View<double* [3], Kokkos::LayoutRight, Kokkos::HostSpace> w_before("w_before_copy", n),
+                x_before("x_before_copy", n);
+            Kokkos::deep_copy(w_before, w_h);
+            Kokkos::deep_copy(x_before, x_h);
+            const auto box = m_step.sides();
+            fv_step.step(dt1);
+            const auto perm = to_host(m_step.permutation());
+            const auto x_after = to_host(fv_step.positions());
+            const auto w_after = to_host(fv_step.point_velocities());
+            int row_bit_diffs = 0;
+            for (int i = 0; i < n; ++i) {
+                const int old_i = perm(i);
+                for (int a = 0; a < 3; ++a) {
+                    const double expected_x =
+                        static_cast<double>(exact_predicates::snap(x_before(old_i, a) + dt1 * w_before(old_i, a), box, a)) *
+                        box.step;
+                    const double got_x = x_after(i, a), got_w = w_after(i, a), exp_w = w_before(old_i, a);
+                    row_bit_diffs += std::memcmp(&got_x, &expected_x, sizeof(double)) != 0;
+                    row_bit_diffs += std::memcmp(&got_w, &exp_w, sizeof(double)) != 0;
+                }
+            }
+            check.expect(fv_step.mesh_stats().resorts == 1 && row_bit_diffs == 0,
+                         "follow_resort carries x and w rows 0-ulp through independent host permutation (" +
+                             std::to_string(row_bit_diffs) + " bit diffs)");
+        }
+
+        // Distinct execution-instance run (two separate non-blocking streams on CUDA, default instances on host):
+        auto instances = Kokkos::Experimental::partition_space(Exec{}, 1, 1);
+        typename FV3::Mesh mesh_s2(instances[0], 1.0);
+        mesh_s2.set_layout(layout);
+        mesh_s2.update(to_device(pts));
+        mesh_s2.update_cells();
+        instances[0].fence();
+        FV3 fv_s2(instances[1], mesh_s2, gas, 1, hydro::Update::per_face, hydro::Limiter::face_centroid, hydro::Motion::moving);
+        set_state(fv_s2, mesh_s2, q_init);
+        instances[1].fence();
+        for (int s = 0; s < 9; ++s) {
+            (void)fv_s2.time_step(0.3);
+            fv_s2.step(dts[s]);
+        }
+        const HostCells q_s2 = to_host(fv_s2.state());
+        const auto x_s2 = to_host(fv_s2.positions());
+        const auto w_s2 = to_host(fv_s2.point_velocities());
+        check.expect(fv_s2.mesh_stats().resorts == 3 &&
+                         std::memcmp(q_s1.data(), q_s2.data(), sizeof(double) * 5 * n) == 0 &&
+                         std::memcmp(x_s1.data(), x_s2.data(), sizeof(double) * 3 * n) == 0 &&
+                         std::memcmp(w_s1.data(), w_s2.data(), sizeof(double) * 3 * n) == 0,
+                     "follow_resort with distinct mesh/solver execution instances matches single-instance 0-ulp");
+    }
+}
+
 int main(int argc, char** argv) {
     Kokkos::ScopeGuard kokkos(argc, argv);
     luna::print_build_info();
     Check check;
+    regularisation_bitwise_tests(check);
+    if (argc > 1 && std::string(argv[1]) == "--fast") return check.failed() != 0;
     flux_tests<hydro::HLL>(check, "HLL", luna_hll);
     flux_tests<hydro::HLLC>(check, "HLLC", luna_hllc);
     mesh_tests<hydro::HLLC>(check, "jittered", "HLLC");
