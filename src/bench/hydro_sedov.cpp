@@ -509,7 +509,7 @@ void run_grid(const Options& o, int argc, char** argv) {
               << " setup_s=" << timer.seconds() << "\n";
     std::vector<double> wall_ms;
     const std::size_t warm_req = std::stoul(flag(argc, argv, "--warm", "10"));
-    const bool cuda_prof = has(argc, argv, "--cuda-profile");
+    const bool cuda_prof = flag(argc, argv, "--cuda-profile", "") == "1";
     bool prof_active = false;
     long long profiled_steps = 0;
     double t = 0;
