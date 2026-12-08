@@ -1453,7 +1453,7 @@ public:
     // pass: which fallback counter the flux pass writes (0, or 1 for a moving step's second pass).
     template <int Order, class Flux>
     void apply(const Flux& flux, double dt, Timings* timings, int pass = 0) {
-        if (pass == 0) Kokkos::deep_copy(exec_, Kokkos::subview(fallback_counts_, 1), 0LL);
+        if (pass == 0) Kokkos::deep_copy(exec_, fallback_counts_, 0LL);
         fallbacks_read_ = false;
         const Geometry geo = geometry_;
         const auto q = q_;
@@ -1489,11 +1489,13 @@ public:
         const bool keep = cache_magnitudes_ && (pass == 1 || (motion_ == Motion::static_mesh && !magnitudes_valid_));
         const auto mag = magnitudes_;
         // One face's flux row (and |area| for the next sweep), and one cell's update in list order.
-        const auto flux_body = KOKKOS_LAMBDA(int f, long long& count) {
+        // A parallel_for: the fallbacks are rare, so they are counted by an atomic add and not by a reduction over every face.
+        const auto counts = fallback_counts_;
+        const auto flux_body = KOKKOS_LAMBDA(int f) {
             int fallbacks = 0;
             double area_mag = 0;
             const State value = flux(f, fallbacks, fallbacks, area_mag);
-            count += fallbacks;
+            if (fallbacks != 0) Kokkos::atomic_add(&counts(pass), static_cast<long long>(fallbacks));  // rare
             for (int v = 0; v < V; ++v) F(f, v) = static_cast<FluxStore>(value[v]);
             if (keep) mag(f) = area_mag;
         };
@@ -1514,8 +1516,7 @@ public:
                 prim(i, V + 1) = radius(geo.volume(i));
             }
         };
-        Kokkos::parallel_reduce("hydro::fluxes", Kokkos::RangePolicy<ExecSpace>(exec_, 0, faces_), flux_body,
-                                Kokkos::subview(fallback_counts_, pass));
+        Kokkos::parallel_for("hydro::fluxes", Kokkos::RangePolicy<ExecSpace>(exec_, 0, faces_), flux_body);
         phase_end(timings, &Timings::fluxes);
         Kokkos::parallel_for("hydro::update", Kokkos::RangePolicy<ExecSpace>(exec_, 0, n_), update_body);
         if (keep) magnitudes_valid_ = true;
