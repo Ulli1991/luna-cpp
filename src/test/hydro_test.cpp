@@ -730,11 +730,9 @@ void regularisation_bitwise_tests(Check& check) {
                          std::to_string(active_cells) + " active cells (" + std::to_string(bit_diffs) + " bit diffs)");
     }
 
-    // Re-sorted moving order-1 runs (layout.every = 3 -> resorts triggered inside follow_resort()):
-    // 1. Track cumulative particle identity `orig_id[i]` independently through every step's `mesh.permutation()` and
-    //    verify every particle's (Q, x) against an un-resorted reference run!
-    // 2. Also verify distinct mesh vs solver execution instances (distinct non-blocking CUDA streams on CUDA builds)
-    //    produce 0-ulp bit-identical Q, x, and w rows to the single-instance run across all 3 resorts!
+    // Re-sorted moving order-1 runs (layout.every = 3, so follow_resort() runs): every particle's (Q, x), tracked through each
+    // step's mesh.permutation(), equals an un-resorted reference run; and distinct mesh and solver execution instances (CUDA
+    // streams) give the same bits in Q, x and w as one instance across all 3 resorts.
     {
         const hydro::Gas gas{5.0 / 3.0};
         const int n = 512;
