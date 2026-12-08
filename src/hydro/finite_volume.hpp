@@ -412,6 +412,7 @@ public:
         double* magnitudes = reinterpret_cast<double*>(fluxes + row_bytes);
         if (magnitudes != magnitudes_.data() || faces_ != static_cast<int>(magnitudes_.extent(0))) magnitudes_valid_ = false;
         if (per_face && cache_magnitudes_) magnitudes_ = Magnitudes(magnitudes, faces_);
+        if (reinterpret_cast<double*>(base) != prims_.data()) prims_ready_ = false;  // the rows moved: the last update's are gone
         prims_ = Prims(reinterpret_cast<double*>(base), n_);
         base += prim_bytes();
         if (order_ == 1) gradients_ = Gradients(reinterpret_cast<GStore*>(base), n_);
@@ -1482,7 +1483,8 @@ public:
         }
         const auto F = flux_;
         // A moving step's second pass is on the next step's mesh: its update also writes the next primitive rows (as primitives()).
-        const bool next_prims = pass == 1;
+        // Also a static mesh at order 1 (nothing reads the rows between this update and the next sweep): no primitives() launch.
+        const bool next_prims = pass == 1 || (Order == 1 && motion_ == Motion::static_mesh);
         const auto prim = prims_;
         const Gas gas = gas_;
         // The magnitudes the next sweep reads: from a moving step's second pass, or once on a static mesh.
