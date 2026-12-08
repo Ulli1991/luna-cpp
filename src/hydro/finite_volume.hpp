@@ -1488,12 +1488,17 @@ public:
                     pair(f, 1) = geo.neighbour_of(f);
                 });
         }
+        if (gcl_trace_) {
+            gcl_volume_ = Kokkos::View<double*, Memory>(Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("hydro_gcl_volume")), n_);
+            Kokkos::deep_copy(exec_, gcl_volume_, geometry_.volume);
+        }
         move(dt, timings);
         borrow_scratch();
         const int new_faces = faces_;
         Kokkos::deep_copy(exec_, fallback_counts_, 0LL);
         fallbacks_read_ = false;
         const OnePassFlux flux{{q_, prims_, gradients_, exponents_, w_, geometry_, gas_, dt}, old_centroid_, steps_, box.step / dt};
+        if (gcl_trace_) trace_volumes(flux, old_faces, new_faces, dt);
         const Geometry geo = geometry_;
         const auto q = q_;
         const auto F = flux_;
@@ -1556,6 +1561,103 @@ public:
         if (keep) magnitudes_valid_ = true;
         prims_ready_ = true;
         phase_end(timings, &Timings::update);
+    }
+
+    // LUNA_GCL_TRACE (diagnostic): per step, how far the faces' swept volumes dt * w_f . A are from each cell's volume change,
+    // |V_new - V_old - sum| / V_new, as max and mean over all cells and over the cells whose faces all kept their number.
+    // Four forms: one-pass (mid-step w_f times the mean area) and two-pass (half of each mesh's), each with and without the
+    // 0.9 |d| limit of the face velocity. Used by: step_moving_one_pass().
+    void trace_volumes(const OnePassFlux& flux, int old_faces, int new_faces, double dt) {
+        const Geometry geo = geometry_;
+        const auto area = old_area_;
+        const auto centroid = old_centroid32_;
+        const auto pair = old_pair_;
+        Kokkos::View<double* [6], Kokkos::LayoutRight, Memory> swept("hydro_gcl_swept", n_);
+        Kokkos::parallel_for(
+            "hydro::gcl_trace", Kokkos::RangePolicy<ExecSpace>(exec_, 0, std::max(old_faces, new_faces)), KOKKOS_LAMBDA(int f) {
+                // w_f . a of AREPO's face velocity; hit: the limit applied.
+                auto rate = [&](Vec a, Vec d, Vec fc, Vec wo, Vec wj, bool limited, bool& hit) {
+                    const double dist = Kokkos::sqrt(dot(d, d)), inv_dist = 1.0 / dist;
+                    const Vec c = fc - d * 0.5;
+                    double facv = dot(c, wo - wj) * inv_dist;
+                    const double limit = 0.9 * dist, c2 = dot(c, c);
+                    if (c2 > limit * limit) {
+                        hit = true;
+                        if (limited) facv *= limit / Kokkos::sqrt(c2);
+                    }
+                    return dot((wo + wj) * 0.5 + d * (facv * inv_dist), a);
+                };
+                auto add = [&](int o, int j, const double (&s)[4], bool unmatched, bool hit) {
+                    for (int k = 0; k < 4; ++k) {
+                        Kokkos::atomic_add(&swept(o, k), dt * s[k]);
+                        Kokkos::atomic_add(&swept(j, k), -dt * s[k]);
+                    }
+                    if (unmatched) Kokkos::atomic_add(&swept(o, 4), 1.0), Kokkos::atomic_add(&swept(j, 4), 1.0);
+                    if (hit) Kokkos::atomic_add(&swept(o, 5), 1.0), Kokkos::atomic_add(&swept(j, 5), 1.0);
+                };
+                bool matched = false;
+                Vec a_old{}, fc_old{};
+                if (f < old_faces) {
+                    a_old = geo.row(area, f);
+                    fc_old = make_vec<D>([&](int k) { return static_cast<double>(centroid(f, k)); });
+                }
+                if (f < new_faces) {
+                    const int o = geo.owner_of(f), j = geo.neighbour_of(f);
+                    const Vec a = geo.area_of(f), fc = geo.face_centroid_of(f), d = geo.separation(o, j);
+                    const Vec wo = flux.velocity(o), wj = flux.velocity(j);
+                    matched = f < old_faces && pair(f, 0) == o && pair(f, 1) == j;
+                    bool hit = false, other = false;
+                    double s[4];
+                    if (matched) {
+                        const Vec d_mid = d - (wj - wo) * (0.5 * dt), d_old = d - (wj - wo) * dt;
+                        const Vec a_mid = (a_old + a) * 0.5, fc_mid = (fc_old + fc) * 0.5;
+                        s[0] = rate(a_mid, d_mid, fc_mid, wo, wj, true, hit);
+                        s[1] = rate(a_mid, d_mid, fc_mid, wo, wj, false, other);
+                        s[2] = 0.5 * rate(a_old, d_old, fc_old, wo, wj, true, other) + 0.5 * rate(a, d, fc, wo, wj, true, other);
+                        s[3] = 0.5 * rate(a_old, d_old, fc_old, wo, wj, false, other) + 0.5 * rate(a, d, fc, wo, wj, false, other);
+                    } else {
+                        s[0] = s[2] = 0.5 * rate(a, d, fc, wo, wj, true, hit);
+                        s[1] = s[3] = 0.5 * rate(a, d, fc, wo, wj, false, other);
+                    }
+                    add(o, j, s, !matched, hit);
+                }
+                if (f < old_faces && !matched) {
+                    const int o = pair(f, 0), j = pair(f, 1);
+                    const Vec wo = flux.velocity(o), wj = flux.velocity(j);
+                    const Vec d_old = geo.separation(o, j) - (wj - wo) * dt;
+                    bool hit = false, other = false;
+                    double s[4];
+                    s[0] = s[2] = 0.5 * rate(a_old, d_old, fc_old, wo, wj, true, hit);
+                    s[1] = s[3] = 0.5 * rate(a_old, d_old, fc_old, wo, wj, false, other);
+                    add(o, j, s, true, hit);
+                }
+            });
+        const auto sums = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, swept);
+        const auto before = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, gcl_volume_);
+        const auto after = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, geometry_.volume);
+        double worst[2][4] = {}, mean[2][4] = {}, change = 0;
+        long long cells[2] = {0, 0}, limited = 0;
+        for (int i = 0; i < n_; ++i) {
+            const bool clean = sums(i, 4) == 0;
+            limited += sums(i, 5) > 0;
+            change = std::max(change, std::abs(after(i) - before(i)) / after(i));
+            for (int set = 0; set < 2; ++set) {
+                if (set == 1 && !clean) continue;
+                ++cells[set];
+                for (int k = 0; k < 4; ++k) {
+                    const double defect = std::abs(after(i) - before(i) - sums(i, k)) / after(i);
+                    worst[set][k] = std::max(worst[set][k], defect);
+                    mean[set][k] += defect;
+                }
+            }
+        }
+        std::printf("gcl: step=%lld faces=%d->%d cells=%d clean=%lld limited=%lld dV_max=%.3e", ++gcl_steps_, old_faces, new_faces, n_,
+                    cells[1], limited, change);
+        const char* names[4] = {"one", "one_nolimit", "two", "two_nolimit"};
+        for (int set = 0; set < 2; ++set)
+            for (int k = 0; k < 4; ++k)
+                std::printf(" %s%s=%.3e/%.3e", names[k], set ? "_clean" : "", worst[set][k], mean[set][k] / std::max(1LL, cells[set]));
+        std::printf("\n");
     }
 
     // Step 0 and 1 of a moving step. Used by: step_moving(), step_moving_one_pass().
@@ -3217,6 +3319,9 @@ private:
     OldCentroids old_centroid32_;
     OldPairs old_pair_;
     int passes_ = std::getenv("LUNA_PASSES") ? std::atoi(std::getenv("LUNA_PASSES")) : 2;  // flux passes of a moving step
+    bool gcl_trace_ = std::getenv("LUNA_GCL_TRACE") != nullptr;  // trace_volumes(): swept volumes against volume changes (diagnostic)
+    Kokkos::View<double*, Memory> gcl_volume_;
+    long long gcl_steps_ = 0;
     Kokkos::View<char*, Memory> held_;  // moving step: the rows of prims_, gradients_, exponents_
     Kokkos::View<char*, Memory> own_scratch_;  // after release_mesh(): the cell rows and face fluxes
     Gradients gradients_;
