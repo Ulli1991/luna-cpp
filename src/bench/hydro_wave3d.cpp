@@ -7,6 +7,9 @@
 #include "support.hpp"
 
 #include <array>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -44,12 +47,20 @@ int run(int argc, char** argv) {
     const long long max_steps = std::stoll(flag(argc, argv, "--max-steps", "0"));
     const bool moving = has(argc, argv, "--moving");
     const std::string out = flag(argc, argv, "--out", "");
-    const hydro::Problem3D p = hydro::problem_3d(problem, nx);
+    hydro::Problem3D p = hydro::problem_3d(problem, nx);
+    if (has(argc, argv, "--cube")) p.cells = {nx, nx, nx}, p.side = {1, 1, 1};  // the unit cube, nx cells an axis
     const double t_end = std::stod(flag(argc, argv, "--t-end", std::to_string(p.t_end).c_str()));
     const Box box(p.side[0], p.side[1], p.side[2]);
     const hydro::Gas gas{hydro::wave_gamma};
     Points points;
-    for (const auto& q : hydro::jittered_points(p, jitter)) points.push_back(Point{q[0], q[1], q[2]});
+    // --points: the generators from a file of raw float64 rows x, y, z in the box, instead of the jittered lattice.
+    if (const std::string file = flag(argc, argv, "--points", ""); !file.empty()) {
+        std::ifstream in(file, std::ios::binary);
+        for (double q[3]; in.read(reinterpret_cast<char*>(q), sizeof q);) points.push_back(Point{q[0], q[1], q[2]});
+        if (points.empty()) throw std::invalid_argument("hydro_wave3d: no points in " + file);
+    } else {
+        for (const auto& q : hydro::jittered_points(p, jitter)) points.push_back(Point{q[0], q[1], q[2]});
+    }
     const long long n = static_cast<long long>(points.size());
     const Exec exec;
     typename FV::Mesh mesh(exec, box);
@@ -59,6 +70,8 @@ int run(int argc, char** argv) {
     mesh.update_cells();
     FV fv(exec, mesh, gas, 1, hydro::Update::per_face, has(argc, argv, "--limiter=none") ? hydro::Limiter::none : hydro::Limiter::face_centroid,
           moving ? hydro::Motion::moving : hydro::Motion::static_mesh, !has(argc, argv, "--plain-faces"));
+    fv.set_passes(std::stoi(flag(argc, argv, "--passes", "2")));
+    std::array<double, 5> before{};
     {
         const auto x = to_host(mesh.positions());
         const auto c = to_host(mesh.centroid());
@@ -68,7 +81,7 @@ int run(int argc, char** argv) {
             double at[2];
             for (int a = 0; a < 2; ++a) at[a] = std::fmod(x(i, a) + c(i, a) + 2 * p.side[a], p.side[a]) + p.origin[a];
             const State u = hydro::conserved(hydro::wave_initial(problem, at[0], at[1], amp), gas);
-            for (int v = 0; v < 5; ++v) Q(i, v) = u[v] * V(i);
+            for (int v = 0; v < 5; ++v) before[v] += Q(i, v) = u[v] * V(i);
         }
         Kokkos::deep_copy(fv.state(), Q);
     }
@@ -87,6 +100,27 @@ int run(int argc, char** argv) {
     const hydro::MeshStats& ms = fv.mesh_stats();
     std::cout << "ours3d: problem=" << problem << " nx=" << nx << " n=" << n << " moving=" << moving << " courant=" << courant << " jitter=" << jitter
               << " steps=" << steps << " t=" << t << " rebuilds=" << ms.rebuilds << " fallbacks=" << fallbacks << " precision=" << flag(argc, argv, "--precision", "default") << " wall_s=" << wall << " M_cell_updates_per_s=" << n * steps / wall / 1e6 << "\n";
+    {  // Conservation over the run, and the deviation from the uniform state rho = 1, P = 1 / gamma, v = 0 (meaningful with --amp=0).
+        mesh.update_cells();
+        const auto V = to_host(mesh.volume());
+        const auto Q = to_host(fv.state());
+        std::array<double, 5> after{};
+        double rho_max = 0, rho_l1 = 0, p_max = 0, v_max = 0, volume = 0;
+        for (long long i = 0; i < n; ++i) {
+            for (int v = 0; v < 5; ++v) after[v] += Q(i, v);
+            const State W = hydro::primitive(State{Q(i, 0) / V(i), Q(i, 1) / V(i), Q(i, 2) / V(i), Q(i, 3) / V(i), Q(i, 4) / V(i)}, gas);
+            rho_max = std::max(rho_max, std::abs(W[0] - 1));
+            rho_l1 += std::abs(W[0] - 1) * V(i);
+            p_max = std::max(p_max, std::abs(hydro::wave_gamma * W[4] - 1));
+            v_max = std::max({v_max, std::abs(W[1]), std::abs(W[2]), std::abs(W[3])});
+            volume += V(i);
+        }
+        std::printf("conservation: passes=%d mass=%.3e energy=%.3e momentum=(%.3e,%.3e,%.3e) flips=%lld\n", fv.passes(),
+                    (after[0] - before[0]) / before[0], (after[4] - before[4]) / before[4], after[1] - before[1], after[2] - before[2],
+                    after[3] - before[3], static_cast<long long>(ms.device_flips + ms.host_flips));
+        std::printf("uniform: passes=%d steps=%lld rho_max=%.3e rho_L1=%.3e gammaP_max=%.3e v_max=%.3e\n", fv.passes(), steps, rho_max,
+                    rho_l1 / volume, p_max, v_max);
+    }
     if (!out.empty()) {
         mesh.update_cells();
         const auto x = to_host(mesh.positions());

@@ -42,7 +42,7 @@ bool has(int argc, char** argv, const char* name) {
 
 // Parsed flags. Filled by: main; Used by: run.
 struct Options {
-    int n = 0, order = 1, steps = 0, repeats = 1;
+    int n = 0, order = 1, steps = 0, repeats = 1, passes = 2;
     double jitter = 0, bulk = 0, courant = 0.8, fixed_dt = 0, t_end = 1.5, stop_after = 0;
     bool moving = false, phases = false, memory = false, fixed = false, resume = false, count_fallbacks = false;
     std::vector<double> out_times;
@@ -163,6 +163,7 @@ int run(const Options& o) {
         Fv fv(exec, mesh, hydro::Gas{gas_gamma}, o.order, o.update, o.limiter,
               o.moving ? hydro::Motion::moving : hydro::Motion::static_mesh);
         if (o.rule == hydro::StepRule::luna) fv.set_step_rule(hydro::StepRule::luna);
+        fv.set_passes(o.passes);
         {
             auto q = Kokkos::create_mirror_view(fv.state());
             auto volume = Kokkos::create_mirror_view(mesh.volume());
@@ -347,6 +348,7 @@ int main(int argc, char** argv) {
     Options o;
     o.n = std::atoi(argv[1]);
     o.moving = has(argc, argv, "--moving");
+    o.passes = std::stoi(flag(argc, argv, "--passes", "2"));
     o.phases = has(argc, argv, "--phases");
     o.memory = has(argc, argv, "--memory");
     o.count_fallbacks = has(argc, argv, "--count-fallbacks");

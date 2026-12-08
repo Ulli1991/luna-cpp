@@ -190,6 +190,7 @@ struct Options {
     long long max_steps = 0;
     Box box{1.0};
     bool phases = false;       // --phases: fence and time each phase of a step (off: one wall time a step)
+    int passes = 2;            // --passes: flux passes of a moving step (1: the one-pass prototype)
     bool plain_faces = false;  // --plain-faces: the mesh layout as the flags set it (the hydro's default: owner bit, and faces by owner when static)
     bool keep_mesh = false;    // --keep-mesh: a static run keeps the whole mesh (by default the hydro lets go of it, FiniteVolume::release_mesh)
     voronoi::Layout layout;  // the mesh's memory layout (--curve, --every, --far, --owner-faces, --owner-bit)
@@ -259,6 +260,7 @@ void run(const Options& o, Points points) {
 
     FV fv(exec, mesh, gas, o.order, o.update, o.limiter, o.moving ? hydro::Motion::moving : hydro::Motion::static_mesh,
           !o.plain_faces);
+    fv.set_passes(o.passes);
     {  // Q = U V: the background moving with the bulk velocity, the blast's pressure on top
         auto Q = Kokkos::create_mirror_view(fv.state());
         for (long long i = 0; i < n; ++i) {
@@ -624,6 +626,7 @@ int main(int argc, char** argv) {
     o.riemann = flag(argc, argv, "--riemann", "hllc");
     o.precision = flag(argc, argv, "--precision", "default");
     o.moving = flag(argc, argv, "--moving", "") == "1";
+    o.passes = std::stoi(flag(argc, argv, "--passes", "2"));
     o.blast = flag(argc, argv, "--no-blast", "") != "1";
     o.cold = std::stod(flag(argc, argv, "--cold", "1"));
     o.bulk = std::stod(flag(argc, argv, "--bulk", "0"));  // km/s along x
