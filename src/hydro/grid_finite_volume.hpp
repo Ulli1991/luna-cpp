@@ -77,6 +77,12 @@ public:
             tiles_[a] = (n_[a] + t - 1) / t;
         }
         if (tile_[0] * tile_[1] * tile_[2] > 1024) throw std::invalid_argument("GridFiniteVolume: more than 1024 cells in a tile");
+        whole_tiles_ = n_[0] % tile_[0] == 0 && n_[1] % tile_[1] == 0 && n_[2] % tile_[2] == 0;
+        team_size_ = tile_[0] * tile_[1] * tile_[2];
+        if constexpr (!device) {  // a host team may hold fewer threads than a tile has cells: asked here once, not every step
+            const Teams probe(exec_, tiles_[0] * tiles_[1] * tiles_[2], Kokkos::AUTO);
+            team_size_ = std::max(1, std::min(team_size_, probe.team_size_max(StepTeam<true>{}, Kokkos::ParallelReduceTag{})));
+        }
 #if !defined(KOKKOS_ENABLE_CUDA)
         if (o.kernel == Kernel::cuda) throw std::invalid_argument("GridFiniteVolume: Kernel::cuda needs Kokkos's CUDA backend");
 #endif
@@ -155,13 +161,9 @@ public:
             from_key_ = true;
 #endif
         } else {
-            const int league = tiles_[0] * tiles_[1] * tiles_[2], tile_cells = tile_[0] * tile_[1] * tile_[2];
-            int team_size = tile_cells;
-            if constexpr (!device) {
-                const Teams probe(exec_, league, Kokkos::AUTO);
-                team_size = std::min(tile_cells, probe.team_size_max(StepTeam<true>{W, H, a, p_, dt, {tile_[0], tile_[1], tile_[2]}, {tiles_[0], tiles_[1], tiles_[2]}}, Kokkos::ParallelReduceTag{}));
-            }
-            const Teams teams(exec_, league, std::max(1, team_size));
+            const Teams teams(exec_, tiles_[0] * tiles_[1] * tiles_[2], team_size_);
+            // The faces or the whole step over the tiles: Edge tests each cell against the grid edge, needed only where a tile overhangs.
+            const auto run = [&](const auto& f) { Kokkos::parallel_reduce(o_.split ? "grid_faces" : "grid_step", teams, f, Kokkos::Min<double, Memory>(dt_)); };
             if (o_.split) {
                 const Params p = p_;
                 const double h = 0.5 * dt;
@@ -171,11 +173,15 @@ public:
                         const int i = static_cast<int>(c / (static_cast<long>(H.m[2]) * H.m[1]));
                         predictor_any<D>(W, H, i - 1, D > 1 ? j - 1 : j, D > 2 ? k - 1 : k, p, h);
                     });
-                const StepTeam<true> f{W, H, a, p_, dt, {tile_[0], tile_[1], tile_[2]}, {tiles_[0], tiles_[1], tiles_[2]}};
-                Kokkos::parallel_reduce("grid_faces", teams, f, Kokkos::Min<double, Memory>(dt_));
+                if (whole_tiles_)
+                    run(StepTeam<true, false>{W, H, a, p_, dt, {tile_[0], tile_[1], tile_[2]}, {tiles_[0], tiles_[1], tiles_[2]}});
+                else
+                    run(StepTeam<true, true>{W, H, a, p_, dt, {tile_[0], tile_[1], tile_[2]}, {tiles_[0], tiles_[1], tiles_[2]}});
             } else {
-                const StepTeam<false> f{W, H, a, p_, dt, {tile_[0], tile_[1], tile_[2]}, {tiles_[0], tiles_[1], tiles_[2]}};
-                Kokkos::parallel_reduce("grid_step", teams, f, Kokkos::Min<double, Memory>(dt_));
+                if (whole_tiles_)
+                    run(StepTeam<false, false>{W, H, a, p_, dt, {tile_[0], tile_[1], tile_[2]}, {tiles_[0], tiles_[1], tiles_[2]}});
+                else
+                    run(StepTeam<false, true>{W, H, a, p_, dt, {tile_[0], tile_[1], tile_[2]}, {tiles_[0], tiles_[1], tiles_[2]}});
             }
             from_key_ = false;
         }
@@ -185,7 +191,7 @@ public:
 
     // The Kokkos form of step_kernel (grid_cuda.hpp): one team per tile, one thread per cell, the same numbering and cell_step().
     // Public: CUDA kernels cannot take a private type. Split: the faces pass of the split step.
-    template <bool Split>
+    template <bool Split, bool Edge = false>
     struct StepTeam {
         Field<D> W;
         HalfField<D> H;
@@ -202,10 +208,11 @@ public:
                 Kokkos::TeamThreadRange(m, tile[0] * tile[1] * tile[2]),
                 [&](int t, double& low) {
                     const int k = tz * tile[2] + t % tile[2], j = ty * tile[1] + (t / tile[2]) % tile[1], i = tx * tile[0] + t / (tile[2] * tile[1]);
-                    if (i < W.n[0] && j < W.n[1] && k < W.n[2]) {
-                        const double cell = cell_step<D, Riemann, Split>(W, a, i, j, k, p, dt, H);
-                        if (cell < low) low = cell;
+                    if constexpr (Edge) {
+                        if (!(i < W.n[0] && j < W.n[1] && k < W.n[2])) return;
                     }
+                    const double cell = cell_step<D, Riemann, Split>(W, a, i, j, k, p, dt, H);
+                    if (cell < low) low = cell;
                 },
                 Kokkos::Min<double>(tile_low));
             Kokkos::single(Kokkos::PerTeam(m), [&] {
@@ -220,6 +227,8 @@ private:
     Params p_;
     int n_[3] = {1, 1, 1};
     int tile_[3] = {1, 1, 1}, tiles_[3] = {1, 1, 1};
+    int team_size_ = 1;        // threads of a team: a tile's cells on a device, what the host allows there
+    bool whole_tiles_ = true;  // the tiles divide the grid on every axis
     long cells_ = 0;
     Fields U_, U_next_, W_, W_next_, H_;
     long half_cells_ = 0;

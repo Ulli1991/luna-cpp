@@ -1,4 +1,4 @@
-// CTest `hydro_wave`: L1 accuracy of the moving 3D step (MUSCL-Hancock on a moving mesh) on smooth flow with a known end state.
+// CTest `hydro_wave`: L1 accuracy of the moving 3D step (two-pass RK2) on smooth flow with a known end state.
 // Drives FiniteVolume<3>::time_step and step on hydro::wave_initial problems (src/hydro/finite_volume.hpp, problems_3d.hpp).
 // Bounds are measured plus 10 %; rates sit just below measured: rho 2.2 and 1.7.
 

@@ -85,7 +85,7 @@ public:
     static constexpr double cell_shaping_speed = 0.5, cell_max_angle_factor = 2.25;
 
     // mesh: built, update_cells() done. Static: its geometry must not change. Moving: this object owns the positions.
-    // Moving at order 1: MUSCL-Hancock on a moving mesh, step_moving().
+    // Moving at order 1: two-pass RK2 (Heun) with a MUSCL-Hancock-type predictor (Pakmor et al. 2016), step_moving().
     // owner_layout (3D): the lists carry the owner bit (voronoi::Layout::owner_bit), set here if the mesh lacks it. Same bits.
     FiniteVolume(const ExecSpace& exec, Mesh& mesh, const Gas& gas, int order, Update update,
                  Limiter limiter = Limiter::face_centroid, Motion motion = Motion::static_mesh, bool owner_layout = true)
@@ -1394,7 +1394,7 @@ public:
         }
     };
 
-    // MUSCL-Hancock on a moving mesh, AREPO next generation's step, replacing advance()+move() in step():
+    // Two-pass RK2 (Heun) with a MUSCL-Hancock-type predictor (Pakmor et al. 2016; AREPO-ng), for advance()+move():
     //  0. points to the mesh's grid, w to whole grid steps per dt, so each face moves as the snapped points do (luna-cpp #23)
     //  1. keep the centroids of t^n  2. apply() the fluxes of t^n (half dt)  3. move()  4. borrow_scratch()  5. apply() those of t^n+1 (half dt)
     // Used by: step().
@@ -2463,7 +2463,7 @@ public:
         geometry.adjoint(Vbar, cbar, Abar, xfbar, xbar);
     }
 
-    // ---- Order 1 (step_moving(): MUSCL-Hancock in two passes, on the meshes of t^n and t^n+1). The derivative also goes through the
+    // ---- Order 1 (step_moving(): two-pass RK2 on the meshes of t^n and t^n+1). The derivative also goes through the
     // limited fit's geometry (centroid offsets, weights |A|, the limiter's face offsets) and the second pass's geometry.
     // The tangents of the geometry cell i's fit and limiter read. Used by: moving_gradient_tangent().
     struct FitGeometry {
