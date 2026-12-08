@@ -75,27 +75,8 @@ public:
     // Whole steps of the mesh grid each point moves over a moving step (int32: exact, 12 B a cell in 3D).
     using Steps = Kokkos::View<int* [D], Kokkos::LayoutRight, Memory>;
     using Unmanaged = Kokkos::MemoryTraits<Kokkos::Unmanaged>;
-    // Per cell and step, written by primitives(): W = primitive(Q / V) split into a 32-B sector head + tail, and (c_s, r)
-    // in its own 16-B view so Sweep and FaceFlux random neighbour gathers never fetch c_s or r.
-    struct Prims {
-        Kokkos::View<double* [4], Kokkos::LayoutRight, Memory, Unmanaged> w4;
-        Kokkos::View<double*, Memory, Unmanaged> w_last;
-        Kokkos::View<double* [2], Kokkos::LayoutRight, Memory, Unmanaged> cr;
-        Prims() = default;
-        Prims(double* w4_ptr, double* last_ptr, double* cr_ptr, int n)
-            : w4(w4_ptr, n), w_last(D == 3 ? last_ptr : nullptr, D == 3 ? n : 0), cr(cr_ptr, n) {}
-        template <class Rows>
-        explicit Prims(const Rows& r, std::enable_if_t<Rows::rank == 2, int> = 0) : legacy(r.data(), r.extent(0)) {}
-        Kokkos::View<double* [V + 2], Kokkos::LayoutRight, Memory, Unmanaged> legacy{};
-        KOKKOS_INLINE_FUNCTION double& operator()(int i, int c) const {
-            if (legacy.data()) return legacy(i, c);
-            if (c < 4) return w4(i, c);
-            if constexpr (D == 3) {
-                if (c == 4) return w_last(i);
-            }
-            return cr(i, c - V);
-        }
-    };
+    // Per cell and step, written by primitives(): W = primitive(Q / V), the sound speed, the radius.
+    using Prims = Kokkos::View<double* [V + 2], Kokkos::LayoutRight, Memory, Unmanaged>;
     using Gradients = Kokkos::View<GStore* [gradient_width], Kokkos::LayoutRight, Memory, Unmanaged>;
     using Exponents = Kokkos::View<std::uint32_t*, Memory, Unmanaged>;  // FP16 gradients: one byte per group
     using FaceFluxes = Kokkos::View<FluxStore* [V], Kokkos::LayoutRight, Memory, Unmanaged>;
@@ -404,10 +385,7 @@ public:
 
     // Sizes of the per-cell rows, each part on a 32-byte boundary. Used by: borrow_scratch(), the constructor.
     static constexpr std::size_t sectors(std::size_t bytes) { return (bytes + 31) / 32 * 32; }
-    std::size_t prim_w4_bytes() const { return sectors(sizeof(double) * 4 * static_cast<std::size_t>(n_)); }
-    std::size_t prim_last_bytes() const { return D == 3 ? sectors(sizeof(double) * static_cast<std::size_t>(n_)) : 0; }
-    std::size_t prim_cr_bytes() const { return sectors(sizeof(double) * 2 * static_cast<std::size_t>(n_)); }
-    std::size_t prim_bytes() const { return prim_w4_bytes() + prim_last_bytes() + prim_cr_bytes(); }
+    std::size_t prim_bytes() const { return sectors(sizeof(double) * (V + 2) * static_cast<std::size_t>(n_)); }
     std::size_t gradient_bytes() const { return order_ == 1 ? sizeof(GStore) * gradient_width * static_cast<std::size_t>(n_) : 0; }
     std::size_t exponent_bytes() const { return order_ == 1 && P::half ? sectors(sizeof(std::uint32_t) * static_cast<std::size_t>(n_)) : 0; }
     std::size_t cell_row_bytes() const { return prim_bytes() + gradient_bytes() + exponent_bytes(); }
@@ -434,8 +412,7 @@ public:
         double* magnitudes = reinterpret_cast<double*>(fluxes + row_bytes);
         if (magnitudes != magnitudes_.data() || faces_ != static_cast<int>(magnitudes_.extent(0))) magnitudes_valid_ = false;
         if (per_face && cache_magnitudes_) magnitudes_ = Magnitudes(magnitudes, faces_);
-        prims_ = Prims(reinterpret_cast<double*>(base), reinterpret_cast<double*>(base + prim_w4_bytes()),
-                       reinterpret_cast<double*>(base + prim_w4_bytes() + prim_last_bytes()), n_);
+        prims_ = Prims(reinterpret_cast<double*>(base), n_);
         base += prim_bytes();
         if (order_ == 1) gradients_ = Gradients(reinterpret_cast<GStore*>(base), n_);
         if (exponent_bytes() > 0) exponents_ = Exponents(reinterpret_cast<std::uint32_t*>(base + gradient_bytes()), n_);
@@ -1166,8 +1143,7 @@ public:
                 std::max({q_.span() * sizeof(double), x_.span() * sizeof(double), w_.span() * sizeof(double)});
             if (both_meshes_) {
                 max_bytes = std::max({max_bytes, old_centroid_.span() * sizeof(double), steps_.span() * sizeof(int),
-                                      prims_.w4.span() * sizeof(double), prims_.cr.span() * sizeof(double)});
-                if (prims_.w_last.data()) max_bytes = std::max(max_bytes, prims_.w_last.span() * sizeof(double));
+                                      prims_.span() * sizeof(double)});
                 if (order_ == 1) max_bytes = std::max(max_bytes, gradients_.span() * sizeof(GStore));
                 if (exponents_.data()) max_bytes = std::max(max_bytes, exponents_.span() * sizeof(std::uint32_t));
             }
@@ -1178,9 +1154,7 @@ public:
             if (both_meshes_) {
                 permute_on_exec(old_centroid_, "hydro_old_centroid");
                 permute_on_exec(steps_, "hydro_steps");
-                permute_on_exec(prims_.w4, "hydro_prims_w4");
-                if (prims_.w_last.data()) permute_on_exec(prims_.w_last, "hydro_prims_wlast");
-                permute_on_exec(prims_.cr, "hydro_prims_cr");
+                permute_on_exec(prims_, "hydro_prims");
                 if (order_ == 1) permute_on_exec(gradients_, "hydro_gradients");
                 if (exponents_.data()) permute_on_exec(exponents_, "hydro_exponents");
             }
