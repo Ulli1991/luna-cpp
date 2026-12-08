@@ -191,30 +191,72 @@ void conservation(Check& check) {
     check.expect(worst < 1e-13, std::to_string(D) + "D periodic, 20 steps: largest change of a total " + sci(worst) + " (< 1e-13)");
 }
 
-// The CUDA kernel against the Kokkos kernel: the same bits and time steps without FMA contraction, rounding with it (CUDA builds only).
+// The CUDA kernel against the Kokkos kernel: the same bits and time steps without FMA contraction, rounding with it (CUDA builds only);
+// plus explicit masked ceiling-tile parity (e.g. 1x2x64 on odd 17x13x67 and 1x4x32 on 15x11x35) on every backend (host and CUDA).
 void kernel_forms(Check& check) {
-#if defined(KOKKOS_ENABLE_CUDA)
-    const std::array<int, 3> n = {32, 32, 64};
-    const std::array<double, 3> length = {1.0, 0.75, 1.3};
-    std::vector<double> state[2];
-    double dt[2] = {0, 0};
-    for (int f = 0; f < 2; ++f) {
-        g::Options o;
-        o.kernel = f == 0 ? g::Kernel::kokkos : g::Kernel::cuda;
-        g::GridFiniteVolume<3> fv(Exec(), n, length, 1.4, o);
-        set_state<3>(fv, [&](int i, int j, int k) { return g::to_conserved<3>(initial_primitives<3>(i, j, k, n[0], false), fv.params()); });
-        for (int s = 0; s < 10; ++s) fv.step(fv.time_step());
-        state[f] = host_state(fv);
-        dt[f] = fv.time_step();
+    // Masked ceiling-tile parity on odd non-divisor 3D shapes (tests 1x2x64 and 1x4x32 against 1x1x1 on both host and CUDA,
+    // including floors + allow_first_order triggered):
+    for (const bool guards : {false, true}) {
+        const std::array<int, 3> odd_n = {17, 13, 67};
+        const std::array<double, 3> length = {1.0, 0.75, 1.3};
+        const std::array<int, 3> tiles_to_check[3] = {{1, 1, 1}, {1, 2, 64}, {1, 4, 32}};
+        std::vector<double> ref_state;
+        double ref_dt = 0;
+        for (int ti = 0; ti < 3; ++ti) {
+            g::Options o;
+            o.boundary = g::Boundary::periodic;
+            o.floors = guards;
+            o.allow_first_order = guards;
+            for (int a = 0; a < 3; ++a) o.tile[a] = tiles_to_check[ti][a];
+            g::GridFiniteVolume<3> fv(Exec(), odd_n, length, 1.4, o);
+            check.expect(fv.tile()[0] == tiles_to_check[ti][0] && fv.tile()[1] == tiles_to_check[ti][1] &&
+                             fv.tile()[2] == tiles_to_check[ti][2],
+                         "3D odd 17x13x67 selected requested ceiling tile " + std::to_string(fv.tile()[0]) + "x" +
+                             std::to_string(fv.tile()[1]) + "x" + std::to_string(fv.tile()[2]));
+            set_state<3>(fv, [&](int i, int j, int k) {
+                return g::to_conserved<3>(initial_primitives<3>(i, j, k, odd_n[0], guards), fv.params());
+            });
+            for (int s = 0; s < 4; ++s) fv.step(fv.time_step());
+            const std::vector<double> st = host_state(fv);
+            const double dt = fv.time_step();
+            if (ti == 0) {
+                ref_state = st;
+                ref_dt = dt;
+            } else {
+                const Difference d = compare(st, ref_state);
+                const std::string tname = std::to_string(tiles_to_check[ti][0]) + "x" + std::to_string(tiles_to_check[ti][1]) + "x" +
+                                          std::to_string(tiles_to_check[ti][2]);
+                check.expect(d.differ == 0 && dt == ref_dt,
+                             "3D odd 17x13x67 masked tile " + tname + (guards ? " (floors+first_order)" : "") +
+                                 " matches 1x1x1 bit-for-bit (" + std::to_string(d.differ) + " differ)");
+            }
+        }
     }
-    // With FMA contraction nvcc contracts the same source differently in the two kernels (measured: a quarter of the values differ
-    // after 10 steps, by rounding), so the bits are asked for only without it.
-    const Difference d = compare(state[1], state[0]);
-    const bool ok = exact ? d.differ == 0 && dt[0] == dt[1] : d.relative < 1e-12 && std::abs(dt[0] / dt[1] - 1) < 1e-12;
-    check.expect(ok, std::string("3D 32x32x64, 10 steps: CUDA kernel against Kokkos kernel (") + (exact ? "bits" : "rounding") + "), " +
-                         std::to_string(d.differ) + " values differ (largest " + sci(d.relative) + "), next dt " + (dt[0] == dt[1] ? "equal" : "differs"));
-#else
-    (void)check;
+#if defined(KOKKOS_ENABLE_CUDA)
+    for (const auto& [n, tag, guards] : {std::tuple<std::array<int, 3>, const char*, bool>{{32, 32, 64}, "32x32x64", false},
+                                         std::tuple<std::array<int, 3>, const char*, bool>{{17, 13, 67}, "17x13x67 odd", false},
+                                         std::tuple<std::array<int, 3>, const char*, bool>{{17, 13, 67}, "17x13x67 odd+guards", true}}) {
+        const std::array<double, 3> length = {1.0, 0.75, 1.3};
+        std::vector<double> state[2];
+        double dt[2] = {0, 0};
+        for (int f = 0; f < 2; ++f) {
+            g::Options o;
+            o.kernel = f == 0 ? g::Kernel::kokkos : g::Kernel::cuda;
+            o.floors = guards;
+            o.allow_first_order = guards;
+            g::GridFiniteVolume<3> fv(Exec(), n, length, 1.4, o);
+            set_state<3>(fv, [&](int i, int j, int k) { return g::to_conserved<3>(initial_primitives<3>(i, j, k, n[0], guards), fv.params()); });
+            for (int s = 0; s < 10; ++s) fv.step(fv.time_step());
+            state[f] = host_state(fv);
+            dt[f] = fv.time_step();
+        }
+        // With FMA contraction nvcc contracts the same source differently in the two kernels (measured: a quarter of the values differ
+        // after 10 steps, by rounding), so the bits are asked for only without it.
+        const Difference d = compare(state[1], state[0]);
+        const bool ok = exact ? d.differ == 0 && dt[0] == dt[1] : d.relative < 1e-12 && std::abs(dt[0] / dt[1] - 1) < 1e-12;
+        check.expect(ok, std::string("3D ") + tag + ", 10 steps: CUDA kernel against Kokkos kernel (" + (exact ? "bits" : "rounding") + "), " +
+                             std::to_string(d.differ) + " values differ (largest " + sci(d.relative) + "), next dt " + (dt[0] == dt[1] ? "equal" : "differs"));
+    }
 #endif
 }
 

@@ -59,7 +59,9 @@ __device__ inline void step_body(Field<D> W, HalfField<D> H, Arrays a, Params p,
     const int r = static_cast<int>(blockIdx.x), t = static_cast<int>(threadIdx.x);
     const int tz = r % tiles.z, ty = (r / tiles.z) % tiles.y, tx = r / (tiles.z * tiles.y);
     const int k = tz * tile.z + t % tile.z, j = ty * tile.y + (t / tile.z) % tile.y, i = tx * tile.x + t / (tile.z * tile.y);
-    const double low = block_min(cell_step<D, Riemann, Split>(W, a, i, j, k, p, dt, H));
+    const double cell = (i < W.n[0] && j < W.n[1] && k < W.n[2]) ? cell_step<D, Riemann, Split>(W, a, i, j, k, p, dt, H)
+                                                                 : Kokkos::Experimental::infinity_v<double>;
+    const double low = block_min(cell);
     if (t == 0) atomicMin(key, static_cast<unsigned long long>(order_key(low)));
 }
 template <int D, class Riemann, bool Split, class S = Fixed<>>
@@ -67,8 +69,9 @@ __global__ void LUNA_GRID_BOUNDS step_kernel(Field<D> W, HalfField<D> H, Arrays 
     step_body<D, Riemann, Split, S>(W, H, a, p, dt, tile, tiles, key);
 }
 // Dedicated 3D 1 x 2 x 64 (128-thread) z-shared faces kernel: computes each interior z-face Riemann flux once in 5,200 B
-// of shared memory instead of twice per block (bit-exact). Kept as its own kernel symbol so other tile shapes launched
-// through faces_kernel_128x4 never inherit its 5,200 B static shared-memory or register footprint.
+// of shared memory instead of twice per block (bit-exact), supporting arbitrary/odd grid extents via edge masking. Kept
+// as its own kernel symbol so other tile shapes launched through faces_kernel_128x4 never inherit its 5,200 B static
+// shared-memory or register footprint.
 template <class Riemann, class S>
 __global__ void __launch_bounds__(128, 4) faces_kernel_1x2x64(Field<3> W, HalfField<3> H, Arrays a, Params p, double dt, int3 tiles,
                                                               unsigned long long* key) {
@@ -78,32 +81,33 @@ __global__ void __launch_bounds__(128, 4) faces_kernel_1x2x64(Field<3> W, HalfFi
     const int tz = r % tiles.z, ty = (r / tiles.z) % tiles.y, tx = r / (tiles.z * tiles.y);
     const int lz = t & 63, ly = t >> 6;
     const int k = tz * 64 + lz, j = ty * 2 + ly, i = tx;
-    const State<3> W0 = W(i, j, k), H0 = H(i, j, k);
-    State<3> dU;
-    // Axes x (d = 0) and y (d = 1), identical accumulation order to divergence_split.
-    for (int d = 0; d < 2; ++d) {
-        const int i_m = d == 0 ? i - 1 : i, j_m = d == 1 ? j - 1 : j;
-        const int i_p = d == 0 ? i + 1 : i, j_p = d == 1 ? j + 1 : j;
-        const int i_mm = d == 0 ? i - 2 : i, j_mm = d == 1 ? j - 2 : j;
-        const int i_pp = d == 0 ? i + 2 : i, j_pp = d == 1 ? j + 2 : j;
-        const State<3> Wm = W(i_m, j_m, k), Wp = W(i_p, j_p, k), Wmm = W(i_mm, j_mm, k), Wpp = W(i_pp, j_pp, k);
-        State<3> s0, sm, sp;
-        LUNA_GRID_UNROLL
-        for (int v = 0; v < 5; ++v) {
-            s0[v] = limit(W0[v] - Wm[v], Wp[v] - W0[v], p.limiter);
-            sm[v] = limit(Wm[v] - Wmm[v], W0[v] - Wm[v], p.limiter);
-            sp[v] = limit(Wp[v] - W0[v], Wpp[v] - Wp[v], p.limiter);
+    const bool valid = i < W.n[0] && j < W.n[1] && k < W.n[2];
+    State<3> dU{};
+    if (valid) {
+        const State<3> W0 = W(i, j, k), H0 = H(i, j, k);
+        // Axes x (d = 0) and y (d = 1), identical accumulation order to divergence_split.
+        for (int d = 0; d < 2; ++d) {
+            const int i_m = d == 0 ? i - 1 : i, j_m = d == 1 ? j - 1 : j;
+            const int i_p = d == 0 ? i + 1 : i, j_p = d == 1 ? j + 1 : j;
+            const int i_mm = d == 0 ? i - 2 : i, j_mm = d == 1 ? j - 2 : j;
+            const int i_pp = d == 0 ? i + 2 : i, j_pp = d == 1 ? j + 2 : j;
+            const State<3> Wm = W(i_m, j_m, k), Wp = W(i_p, j_p, k), Wmm = W(i_mm, j_mm, k), Wpp = W(i_pp, j_pp, k);
+            State<3> s0, sm, sp;
+            LUNA_GRID_UNROLL
+            for (int v = 0; v < 5; ++v) {
+                s0[v] = limit(W0[v] - Wm[v], Wp[v] - W0[v], p.limiter);
+                sm[v] = limit(Wm[v] - Wmm[v], W0[v] - Wm[v], p.limiter);
+                sp[v] = limit(Wp[v] - W0[v], Wpp[v] - Wp[v], p.limiter);
+            }
+            const State<3> Fm = face_flux<3, Riemann>(H(i_m, j_m, k), sm, Wm, H0, s0, W0, d, p);
+            const State<3> Fp = face_flux<3, Riemann>(H0, s0, W0, H(i_p, j_p, k), sp, Wp, d, p);
+            LUNA_GRID_UNROLL
+            for (int v = 0; v < 5; ++v) {
+                const double contribution = (Fm[v] - Fp[v]) * p.inv[d];
+                dU[v] = d == 0 ? contribution : dU[v] + contribution;
+            }
         }
-        const State<3> Fm = face_flux<3, Riemann>(H(i_m, j_m, k), sm, Wm, H0, s0, W0, d, p);
-        const State<3> Fp = face_flux<3, Riemann>(H0, s0, W0, H(i_p, j_p, k), sp, Wp, d, p);
-        LUNA_GRID_UNROLL
-        for (int v = 0; v < 5; ++v) {
-            const double contribution = (Fm[v] - Fp[v]) * p.inv[d];
-            dU[v] = d == 0 ? contribution : dU[v] + contribution;
-        }
-    }
-    // Axis z (d = 2): 65 unique z-faces per row of 64 cells, each solved once and shared across (lz - 1, lz).
-    {
+        // Axis z (d = 2): up to 65 unique z-faces per row of up to 64 active cells, each solved once and shared across (lz - 1, lz).
         const State<3> Wm = W(i, j, k - 1), Wp = W(i, j, k + 1), Wmm = W(i, j, k - 2);
         State<3> s0, sm;
         LUNA_GRID_UNROLL
@@ -114,30 +118,34 @@ __global__ void __launch_bounds__(128, 4) faces_kernel_1x2x64(Field<3> W, HalfFi
         const State<3> Fm = face_flux<3, Riemann>(H(i, j, k - 1), sm, Wm, H0, s0, W0, 2, p);
         LUNA_GRID_UNROLL
         for (int v = 0; v < 5; ++v) z_flux[ly][lz][v] = Fm[v];
-        if (lz == 63) {
+        if (lz == 63 || k + 1 == W.n[2]) {
             const State<3> Wpp = W(i, j, k + 2);
             State<3> sp;
             LUNA_GRID_UNROLL
             for (int v = 0; v < 5; ++v) sp[v] = limit(Wp[v] - W0[v], Wpp[v] - Wp[v], p.limiter);
             const State<3> Fp = face_flux<3, Riemann>(H0, s0, W0, H(i, j, k + 1), sp, Wp, 2, p);
             LUNA_GRID_UNROLL
-            for (int v = 0; v < 5; ++v) z_flux[ly][64][v] = Fp[v];
+            for (int v = 0; v < 5; ++v) z_flux[ly][lz + 1][v] = Fp[v];
         }
     }
     __syncthreads();
-    LUNA_GRID_UNROLL
-    for (int v = 0; v < 5; ++v) dU[v] += (z_flux[ly][lz][v] - z_flux[ly][lz + 1][v]) * p.inv[2];
-    const long at = (static_cast<long>(i) * W.n[1] + j) * W.n[2] + k;
-    State<3> U;
-    LUNA_GRID_UNROLL
-    for (int v = 0; v < 5; ++v) {
-        U[v] = a.U[v * W.cells + at] + dt * dU[v];
-        a.U_next[v * W.cells + at] = U[v];
+    double my_dt = Kokkos::Experimental::infinity_v<double>;
+    if (valid) {
+        LUNA_GRID_UNROLL
+        for (int v = 0; v < 5; ++v) dU[v] += (z_flux[ly][lz][v] - z_flux[ly][lz + 1][v]) * p.inv[2];
+        const long at = (static_cast<long>(i) * W.n[1] + j) * W.n[2] + k;
+        State<3> U;
+        LUNA_GRID_UNROLL
+        for (int v = 0; v < 5; ++v) {
+            U[v] = a.U[v * W.cells + at] + dt * dU[v];
+            a.U_next[v * W.cells + at] = U[v];
+        }
+        const State<3> Wn = to_primitive<3>(U, p);
+        LUNA_GRID_UNROLL
+        for (int v = 0; v < 5; ++v) a.W_next[v * W.cells + at] = Wn[v];
+        my_dt = cell_dt<3>(U, p);
     }
-    const State<3> Wn = to_primitive<3>(U, p);
-    LUNA_GRID_UNROLL
-    for (int v = 0; v < 5; ++v) a.W_next[v * W.cells + at] = Wn[v];
-    const double low = block_min(cell_dt<3>(U, p));
+    const double low = block_min(my_dt);
     if (t == 0) atomicMin(key, static_cast<unsigned long long>(order_key(low)));
 }
 

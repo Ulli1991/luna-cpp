@@ -49,19 +49,10 @@ struct has_2d_owner_bit : std::false_type {};
 template <class M>
 struct has_2d_owner_bit<M, std::void_t<decltype(std::declval<const M&>().owner_bit())>> : std::true_type {};
 
-template <class M, class V, class = void>
-struct has_permute_fence_flag : std::false_type {};
-template <class M, class V>
-struct has_permute_fence_flag<M, V, std::void_t<decltype(std::declval<M&>().permute_in_place(std::declval<const V&>(), false))>>
-    : std::true_type {};
-
-template <class M, class V>
-void permute_mesh_view(M& mesh, const V& v, bool fence) {
-    if constexpr (has_permute_fence_flag<M, V>::value)
-        mesh.permute_in_place(v, fence);
-    else
-        mesh.permute_in_place(v);
-}
+template <class M, class = void>
+struct has_mesh_exec : std::false_type {};
+template <class M>
+struct has_mesh_exec<M, std::void_t<decltype(std::declval<const M&>().execution_space())>> : std::true_type {};
 }  // namespace detail
 
 template <int D, class ExecSpace = Kokkos::DefaultExecutionSpace, class Riemann = HLLC,
@@ -1163,22 +1154,30 @@ public:
     }
 
     // The mesh renumbered its cells (voronoi::Layout): every per-cell array that outlives the update follows in place
-    // through mesh_->scratch(), with zero temporary device allocations so 256^3 fits inside 40 GB. Used by: move().
+    // through mesh_->scratch(), with every gather and copy-back ordered on `exec_` and a single final fence (synchronizing
+    // the mesh's execution instance first if the caller supplied distinct streams), and zero temporary device allocations
+    // so 256^3 fits inside 40 GB. Used by: move().
     void follow_resort() {
         if constexpr (D == 3) {
-            auto permute_unmanaged = [&](const auto& v, const char* label) {
+            if constexpr (detail::has_mesh_exec<Mesh>::value) {
+                if (mesh_->execution_space() != exec_) mesh_->execution_space().fence();
+            }
+            const auto order = mesh_->permutation();
+            auto permute_on_exec = [&](const auto& v, const char* label) {
                 using VType = std::decay_t<decltype(v)>;
                 using Value = typename VType::non_const_value_type;
                 using Managed = Kokkos::View<typename VType::non_const_data_type, typename VType::array_layout, Memory>;
                 auto room = mesh_->scratch(v.span() * sizeof(Value));
-                VType staged(reinterpret_cast<Value*>(room.data()), v.layout());
-                Managed own;
-                if (room.extent(0) < v.span() * sizeof(Value)) {
-                    own = Managed(Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string(label)), v.layout());
-                    staged = VType(own.data(), v.layout());
+                Managed staged;
+                if (room.extent(0) >= v.span() * sizeof(Value)) {
+                    VType borrowed(reinterpret_cast<Value*>(room.data()), v.layout());
+                    mesh_order::gather(exec_, order, v, borrowed);
+                    Kokkos::deep_copy(exec_, v, borrowed);
+                } else {
+                    staged = Managed(Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string(label)), v.layout());
+                    mesh_order::gather(exec_, order, v, staged);
+                    Kokkos::deep_copy(exec_, v, staged);
                 }
-                mesh_order::gather(exec_, mesh_->permutation(), v, staged);
-                Kokkos::deep_copy(exec_, v, staged);
             };
             std::size_t max_bytes =
                 std::max({q_.span() * sizeof(double), x_.span() * sizeof(double), w_.span() * sizeof(double)});
@@ -1190,17 +1189,18 @@ public:
                 if (exponents_.data()) max_bytes = std::max(max_bytes, exponents_.span() * sizeof(std::uint32_t));
             }
             (void)mesh_->scratch(max_bytes);
-            detail::permute_mesh_view(*mesh_, q_, false);
-            detail::permute_mesh_view(*mesh_, x_, false);
-            detail::permute_mesh_view(*mesh_, w_, !both_meshes_);
-            if (!both_meshes_) return;
-            detail::permute_mesh_view(*mesh_, old_centroid_, false);
-            detail::permute_mesh_view(*mesh_, steps_, false);
-            permute_unmanaged(prims_.w4, "hydro_prims_w4");
-            if (prims_.w_last.data()) permute_unmanaged(prims_.w_last, "hydro_prims_wlast");
-            permute_unmanaged(prims_.cr, "hydro_prims_cr");
-            if (order_ == 1) permute_unmanaged(gradients_, "hydro_gradients");
-            if (exponents_.data()) permute_unmanaged(exponents_, "hydro_exponents");
+            permute_on_exec(q_, "hydro_Q");
+            permute_on_exec(x_, "hydro_x");
+            permute_on_exec(w_, "hydro_w");
+            if (both_meshes_) {
+                permute_on_exec(old_centroid_, "hydro_old_centroid");
+                permute_on_exec(steps_, "hydro_steps");
+                permute_on_exec(prims_.w4, "hydro_prims_w4");
+                if (prims_.w_last.data()) permute_on_exec(prims_.w_last, "hydro_prims_wlast");
+                permute_on_exec(prims_.cr, "hydro_prims_cr");
+                if (order_ == 1) permute_on_exec(gradients_, "hydro_gradients");
+                if (exponents_.data()) permute_on_exec(exponents_, "hydro_exponents");
+            }
             exec_.fence();
         }
     }
