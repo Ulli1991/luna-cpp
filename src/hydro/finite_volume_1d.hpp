@@ -538,7 +538,7 @@ public:
             }
         }
 
-        // Moving: W + g r, a whole step on (MUSCL-Hancock) when `second`; the cell's own W if rho or P would not stay positive.
+        // Moving: W + g r, predicted a whole step when `second`; the cell's own W if rho or P would not stay positive.
         // Used by: body(), on both meshes.
         KOKKOS_INLINE_FUNCTION State extrapolated(const State& W, const State& g, double r, int second) const {
             if constexpr (Order == 0) {
