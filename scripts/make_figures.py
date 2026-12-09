@@ -1009,7 +1009,9 @@ def fig_throughput():
     scan = scan_1gpu()
     sides = sorted({s for v in scan.values() for s in v})
     fig, (top, low) = plt.subplots(2, 1, figsize=(WIDTH, FIGSIZE[1] * 1.45), sharex=True, gridspec_kw=dict(height_ratios=(3, 1.25), hspace=0))
-    curves = ((("grid", "FP64"), "C3", "-", "P", "fixed grid (FP64)"), (("luna", "FP64"), LUNA_C, "-", "o", "LUNA (Pallas, FP64)"),
+    curves = ((("grid", "FP64"), "C3", "-", "P", "fixed grid (FP64, minmod)"),
+              (("luna_minmod", "FP64"), LUNA_C, "--", "o", "LUNA (Pallas, FP64, minmod)"),
+              (("luna", "FP64"), LUNA_C, "-", "o", "LUNA (Pallas, FP64, MC)"),
               (("static", "double"), STATIC_C, "-", "s", "static Voronoi mesh (FP64)"),
               (("static", "grad16"), STATIC_C, "--", "s", "static, default grad16"),
               (("moving", "double"), MOVING_C, "-", "D", "moving Voronoi mesh, 2-pass (FP64)"),
@@ -1034,7 +1036,7 @@ def fig_throughput():
 def fig_throughput_precision():
     """Each precision option of the static and the moving step on one A100, with LUNA FP64, from the 1-GPU scan."""
     scan = scan_1gpu()
-    sides = sorted({s for (m, _), v in scan.items() if m in ("static", "moving", "luna") for s in v})
+    sides = sorted({s for (m, _), v in scan.items() if m in ("static", "moving") for s in v})
     presets = (("double", "double (FP64)", "k", "-", "o"), ("grad32", "grad32", "C1", "-", "s"),
                ("grad16", "grad16 (default)", "C2", "--", "^"), ("single", "single", "C4", "-.", "v"))
     fig, axes = plt.subplots(2, 2, figsize=(WIDTH, FIGSIZE[1] * 1.45), sharex=True, sharey="row", gridspec_kw=dict(height_ratios=(3, 1.25), hspace=0, wspace=0))
