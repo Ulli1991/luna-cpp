@@ -71,10 +71,13 @@ hydro_program(luna_hydro_wave3d hydro_wave3d src/bench/hydro_wave3d.cpp)
 hydro_program(luna_hydro_kh2d hydro_kh2d src/bench/hydro_kh2d.cpp)
 # device_memory.hpp is the library's.
 target_include_directories(luna_hydro_kh2d PRIVATE ${luna_voronoi_dir}/src/bench)
-# Optional compile-time trims for hydro_sedov (all ON by default so release and CI builds stay unchanged).
-option(LUNA_ALL_PRECISIONS "Build all precision presets in hydro_sedov (OFF: default/grad16 and double only)" ON)
-option(LUNA_ENABLE_HLL "Build HLL Riemann solver instantiations in hydro_sedov" ON)
+# Optional compile-time trims for hydro_sedov and hydro_wave3d (all ON by default so release and CI builds stay unchanged).
+option(LUNA_ALL_PRECISIONS "Build all precision presets in hydro_sedov/hydro_wave3d (OFF: default/grad16 and double only)" ON)
+option(LUNA_ENABLE_HLL "Build HLL Riemann solver instantiations in hydro_sedov/hydro_wave3d" ON)
 option(LUNA_ENABLE_GRID "Build fixed-grid instantiations in hydro_sedov" ON)
+target_compile_definitions(luna_hydro_wave3d PRIVATE
+    LUNA_ALL_PRECISIONS=$<BOOL:${LUNA_ALL_PRECISIONS}>
+    LUNA_ENABLE_HLL=$<BOOL:${LUNA_ENABLE_HLL}>)
 
 # Snapshots need HDF5.
 if(HDF5_FOUND)

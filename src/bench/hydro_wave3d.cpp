@@ -6,6 +6,13 @@
 #include "problems_3d.hpp"
 #include "support.hpp"
 
+#ifndef LUNA_ALL_PRECISIONS
+#define LUNA_ALL_PRECISIONS 1
+#endif
+#ifndef LUNA_ENABLE_HLL
+#define LUNA_ENABLE_HLL 1
+#endif
+
 #include <array>
 #include <algorithm>
 #include <cmath>
@@ -160,15 +167,23 @@ int main(int argc, char** argv) {
     luna::print_build_info();
     const std::string precision = flag(argc, argv, "--precision", "default");
     // --riemann=hll: LUNA's HLL (default precision only).
-    if (flag(argc, argv, "--riemann", "hllc") == "hll") return run<hydro::DefaultPrecision<3>, hydro::HLL>(argc, argv);
+    if (flag(argc, argv, "--riemann", "hllc") == "hll") {
+#if LUNA_ENABLE_HLL
+        return run<hydro::DefaultPrecision<3>, hydro::HLL>(argc, argv);
+#else
+        throw std::invalid_argument("hydro_wave3d: --riemann=hll disabled at build time (LUNA_ENABLE_HLL=OFF)");
+#endif
+    }
     if (precision == "default") return run<hydro::DefaultPrecision<3>>(argc, argv);
     if (precision == "double") return run<hydro::Precision<>>(argc, argv);
-    if (precision == "grad32") return run<hydro::Grad32>(argc, argv);
     if (precision == "grad16") return run<hydro::Precision<double, hydro::Half>>(argc, argv);
+#if LUNA_ALL_PRECISIONS
+    if (precision == "grad32") return run<hydro::Grad32>(argc, argv);
     if (precision == "grad16f") return run<hydro::Precision<double, hydro::Half, float>>(argc, argv);
     if (precision == "riemann32") return run<hydro::Precision<double, float, double, float>>(argc, argv);
     if (precision == "single") return run<hydro::Precision<double, float, float, float>>(argc, argv);
     if (precision == "mixed") return run<hydro::Precision<float, float, float>>(argc, argv);
     if (precision == "low") return run<hydro::Precision<float, hydro::Half, float, float>>(argc, argv);
+#endif
     throw std::invalid_argument("hydro_wave3d: --precision=default|double|grad32|grad16|riemann32|single|mixed|low");
 }

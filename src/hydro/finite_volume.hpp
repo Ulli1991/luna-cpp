@@ -60,6 +60,12 @@ template <class M>
 struct has_pin_tail<M, std::void_t<decltype(std::declval<M&>().pin_tail(std::size_t(0), std::size_t(0)),
                                             std::declval<const M&>().scratch_capacity_bytes())>> : std::true_type {};
 
+template <class M, class = void>
+struct has_centre_scratch : std::false_type {};
+template <class M>
+struct has_centre_scratch<M, std::void_t<decltype(std::declval<M&>().centre_scratch(),
+                                                  std::declval<const M&>().centre_scratch_bytes())>> : std::true_type {};
+
 #if defined(KOKKOS_ENABLE_CUDA)
 // Monotonic IEEE-754 double <-> uint64 key for lock-free device atomicMin of dt. Used by: sweep_lean_cuda_kernel.
 KOKKOS_INLINE_FUNCTION unsigned long long sweep_order_key(double x) {
@@ -96,6 +102,7 @@ struct SweepCudaArgs {
     const int* __restrict__ neigh;
     const double* __restrict__ mag;
     const float* __restrict__ cent32;
+    const std::uint32_t* __restrict__ cent_tan;
     const double* __restrict__ fcen;
     double* __restrict__ w_out;
     GStore* __restrict__ g_out;
@@ -106,8 +113,8 @@ struct SweepCudaArgs {
 };
 
 // Direct raw-pointer 3D order-1 Sweep CUDA kernel: fused 1-div FaceStep+CellStep dt reduction (deletes hydro::time_step),
-// streamed Wj loads, root-free LDL^T, __launch_bounds__(128, 4) -> 0 stack, full L1.
-template <bool Moving, bool HalfGrad, bool UseCent32, class G, class GStore, int GradW>
+// streamed Wj loads, CentMode 0=double/1=float3/2=fp16-tangent, root-free LDL^T, 0 stack, full L1.
+template <bool Moving, bool HalfGrad, int CentMode, class G, class GStore, int GradW>
 __global__ void __launch_bounds__(128, std::is_same_v<G, double> ? 2 : 4) sweep_lean_cuda_kernel(SweepCudaArgs<GStore> P) {
     const int i = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
     double dt_low = Kokkos::Experimental::infinity_v<double>;
@@ -303,22 +310,35 @@ __global__ void __launch_bounds__(128, std::is_same_v<G, double> ? 2 : 4) sweep_
             const int f = tet_mesh::list_face(cf);
             if (any_tiny && __ldg(&P.mag[f]) < tiny) continue;
             double ox, oy, oz;
-            if constexpr (UseCent32) {
-                ox = static_cast<double>(__ldg(&P.cent32[static_cast<long>(f) * 3 + 0]));
-                oy = static_cast<double>(__ldg(&P.cent32[static_cast<long>(f) * 3 + 1]));
-                oz = static_cast<double>(__ldg(&P.cent32[static_cast<long>(f) * 3 + 2]));
+            if constexpr (CentMode == 2) {
+                const int j = cf >= 0 ? __ldg(&P.neigh[f]) : __ldg(&P.owner[f]);
+                const long pj = static_cast<long>(j) * P.pos_stride;
+                const double dx = tet_mesh::wrap(__ldg(&P.pos[pj + 0]) - xi, P.side[0], P.inv[0]);
+                const double dy = tet_mesh::wrap(__ldg(&P.pos[pj + 1]) - yi, P.side[1], P.inv[1]);
+                const double dz = tet_mesh::wrap(__ldg(&P.pos[pj + 2]) - zi, P.side[2], P.inv[2]);
+                const tet_mesh::Vec3 c_i =
+                    tet_mesh::unpack_tangent_centroid_side(tet_mesh::Vec3{dx, dy, dz}, cf >= 0, __ldg(&P.cent_tan[f]));
+                ox = c_i.x;
+                oy = c_i.y;
+                oz = c_i.z;
             } else {
-                const long fi = static_cast<long>(f) * P.fcen_stride;
-                ox = __ldg(&P.fcen[fi + 0]);
-                oy = __ldg(&P.fcen[fi + 1]);
-                oz = __ldg(&P.fcen[fi + 2]);
-            }
-            if (cf < 0) {
-                const int o = __ldg(&P.owner[f]);
-                const long po = static_cast<long>(o) * P.pos_stride;
-                ox += tet_mesh::wrap(__ldg(&P.pos[po + 0]) - xi, P.side[0], P.inv[0]);
-                oy += tet_mesh::wrap(__ldg(&P.pos[po + 1]) - yi, P.side[1], P.inv[1]);
-                oz += tet_mesh::wrap(__ldg(&P.pos[po + 2]) - zi, P.side[2], P.inv[2]);
+                if constexpr (CentMode == 1) {
+                    ox = static_cast<double>(__ldg(&P.cent32[static_cast<long>(f) * 3 + 0]));
+                    oy = static_cast<double>(__ldg(&P.cent32[static_cast<long>(f) * 3 + 1]));
+                    oz = static_cast<double>(__ldg(&P.cent32[static_cast<long>(f) * 3 + 2]));
+                } else {
+                    const long fi = static_cast<long>(f) * P.fcen_stride;
+                    ox = __ldg(&P.fcen[fi + 0]);
+                    oy = __ldg(&P.fcen[fi + 1]);
+                    oz = __ldg(&P.fcen[fi + 2]);
+                }
+                if (cf < 0) {
+                    const int o = __ldg(&P.owner[f]);
+                    const long po = static_cast<long>(o) * P.pos_stride;
+                    ox += tet_mesh::wrap(__ldg(&P.pos[po + 0]) - xi, P.side[0], P.inv[0]);
+                    oy += tet_mesh::wrap(__ldg(&P.pos[po + 1]) - yi, P.side[1], P.inv[1]);
+                    oz += tet_mesh::wrap(__ldg(&P.pos[po + 2]) - zi, P.side[2], P.inv[2]);
+                }
             }
             const G rg0 = static_cast<G>(ox - ci0);
             const G rg1 = static_cast<G>(oy - ci1);
@@ -435,6 +455,19 @@ public:
     using Gradients = Kokkos::View<GStore* [gradient_width], Kokkos::LayoutRight, Memory, Unmanaged>;
     using Exponents = Kokkos::View<std::uint32_t*, Memory, Unmanaged>;  // FP16 gradients: one byte per group
     using FaceFluxes = Kokkos::View<FluxStore* [V], Kokkos::LayoutRight, Memory, Unmanaged>;
+    // Face fluxes split across dead tets_.centre ([0, split)) and mesh scratch ([split, faces)) to avoid growing spare pool.
+    struct SplitFluxes {
+        FaceFluxes lo, hi;
+        int split = 0;
+        KOKKOS_INLINE_FUNCTION FluxStore* row(int f) const {
+            return f < split ? &lo(f, 0) : &hi(f - split, 0);
+        }
+        KOKKOS_INLINE_FUNCTION FluxStore& operator()(int f, int v) const {
+            return f < split ? lo(f, v) : hi(f - split, v);
+        }
+    };
+    KOKKOS_INLINE_FUNCTION static FluxStore* flux_row(const FaceFluxes& F, int f) { return &F(f, 0); }
+    KOKKOS_INLINE_FUNCTION static FluxStore* flux_row(const SplitFluxes& F, int f) { return F.row(f); }
 
     // AREPO next generation's mesh regularisation, as its Sedov examples set it (docs/design.md).
     static constexpr double cell_shaping_speed = 0.5, cell_max_angle_factor = 2.25;
@@ -452,6 +485,7 @@ public:
                 // The caller chose no layout: no re-sort either. The face storage stays as built (float centroids only from a build).
                 voronoi::Layout layout = fast_layout(motion, no_resort(mesh.layout()));
                 layout.float_centroids = mesh.layout().float_centroids;
+                layout.tangent_centroids = mesh.layout().tangent_centroids;
                 mesh.set_layout(layout);
                 mesh.update_cells();
             }
@@ -499,6 +533,9 @@ public:
 #if !defined(LUNA_BIT_EXACT)
         // Scalar |A_f| (8 B/face vs 24 B) + free Voronoi normal d_oj/|d_oj|; eliminates magnitudes_ buffer (-195 B/cell).
         layout.scalar_areas = layout.scalar_areas || (D == 3 && !Mesh::float_rows);
+        // Packed FP16[2] tangent centroids (4 B/face vs 24 B, -164 B/cell) for static 3D non-double gradient policies.
+        if constexpr (D == 3 && !Mesh::float_rows && !std::is_same_v<G, double>)
+            layout.tangent_centroids = layout.tangent_centroids || (motion == Motion::static_mesh);
 #endif
         return layout;
     }
@@ -681,6 +718,8 @@ public:
         Kokkos::View<const float* [3], Kokkos::LayoutRight, Memory> centroid32{};
         // Scalar |A_f| (voronoi::Layout::scalar_areas, 3D); area is then empty and normal is d_oj/|d_oj|.
         Kokkos::View<const double*, Memory> area_mag{};
+        // Packed FP16[2] tangent face centroids around 0.5*d (voronoi::Layout::tangent_centroids, 3D, 4 B/face).
+        Kokkos::View<const std::uint32_t*, Memory> centroid_tan{};
 
         template <class Rows>
         KOKKOS_INLINE_FUNCTION Vec row(const Rows& v, int i) const {
@@ -728,13 +767,38 @@ public:
                 return row(area, f);
             }
         }
-        KOKKOS_INLINE_FUNCTION Vec face_centroid_of(int f) const {
+        KOKKOS_INLINE_FUNCTION Vec face_centroid_of(int f, const Vec& d, double dist, const Vec& n) const {
+            if constexpr (D == 3 && !float_rows && !std::is_same_v<G, double>) {
+                if (centroid_tan.extent(0) != 0) {
+                    if (!(dist > 0.0)) return Vec{};
+                    const tet_mesh::Vec3 c = tet_mesh::unpack_tangent_centroid(
+                        tet_mesh::Vec3{d[0], d[1], d[2]}, dist, tet_mesh::Vec3{n[0], n[1], n[2]}, centroid_tan(f));
+                    return Vec{c.x, c.y, c.z};
+                }
+            }
             if constexpr (float_rows)
                 return make_vec<D>([&](int a) { return static_cast<double>(rows(f, 3 + a)); });
-            else if (centroid32.extent(0) != 0)  // not data(): an empty view of zero rows may have a pointer
+            else if (centroid32.extent(0) != 0)
                 return make_vec<D>([&](int a) { return static_cast<double>(centroid32(f, a)); });
             else
                 return row(face_centroid, f);
+        }
+        KOKKOS_INLINE_FUNCTION Vec face_centroid_of(int f) const {
+            if constexpr (float_rows) {
+                return make_vec<D>([&](int a) { return static_cast<double>(rows(f, 3 + a)); });
+            } else {
+                if constexpr (D == 3 && !std::is_same_v<G, double>) {
+                    if (centroid_tan.extent(0) != 0) {
+                        const Vec d = separation(owner_of(f), neighbour_of(f));
+                        const tet_mesh::Vec3 c =
+                            tet_mesh::unpack_tangent_centroid(tet_mesh::Vec3{d[0], d[1], d[2]}, centroid_tan(f));
+                        return Vec{c.x, c.y, c.z};
+                    }
+                }
+                if (centroid32.extent(0) != 0)  // not data(): an empty view of zero rows may have a pointer
+                    return make_vec<D>([&](int a) { return static_cast<double>(centroid32(f, a)); });
+                return row(face_centroid, f);
+            }
         }
         // Both loads issued at once (no dependent second load).
         KOKKOS_INLINE_FUNCTION int other(int f, int i) const {
@@ -791,6 +855,7 @@ public:
             geometry_.bit = mesh.layout().owner_bit;
             geometry_.centroid32 = mesh.face_centroid32();
             geometry_.area_mag = mesh.area_magnitude();
+            geometry_.centroid_tan = mesh.face_centroid_tan();
             if (geometry_.area_mag.extent(0) != 0) {
                 magnitudes_ = {};
                 magnitudes_valid_ = true;
@@ -823,16 +888,30 @@ public:
         return own_scratch_.data();
     }
 
-    // Primitive, gradient (and FP16 exponent), then face flux rows in the mesh's scratch, 32-byte aligned; a moving step keeps the cell rows in held_.
+    // Primitive, gradient (and FP16 exponent), then face flux rows in dead tets_.centre + mesh scratch, 32-byte aligned.
     // Used by: time_step(), step(), step_moving(); must precede primitives().
     void borrow_scratch() {
         // |area| per face first, then the flux rows: keeps |area| at [0, mag_bytes) so one-pass chunked writes fuse |area|.
         const bool per_face = update_ == Update::per_face;
         const bool need_mag = per_face && cache_magnitudes_ && !has_scalar_area();
         const std::size_t mag_bytes = need_mag ? sectors(sizeof(double) * static_cast<std::size_t>(faces_)) : 0;
-        const std::size_t row_bytes = per_face ? sectors(sizeof(FluxStore) * V * static_cast<std::size_t>(faces_)) : 0;
-        const std::size_t flux_bytes = mag_bytes + row_bytes;
+        const std::size_t fsize = sizeof(FluxStore) * V;
         const bool held = both_meshes_;
+        int split = 0;
+        FaceFluxes lo_view{};
+        if (per_face && held && mesh_) {
+            if constexpr (detail::has_centre_scratch<Mesh>::value) {
+                const std::size_t cbytes = mesh_->centre_scratch_bytes();
+                const int cap_lo = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(faces_), cbytes / fsize));
+                if (cap_lo > 0) {
+                    split = cap_lo;
+                    lo_view = FaceFluxes(reinterpret_cast<FluxStore*>(mesh_->centre_scratch().data()), split);
+                }
+            }
+        }
+        const int hi_faces = per_face ? (faces_ - split) : 0;
+        const std::size_t row_bytes = per_face ? sectors(fsize * static_cast<std::size_t>(hi_faces)) : 0;
+        const std::size_t flux_bytes = mag_bytes + row_bytes;
         char* base = held ? held_.data() : scratch(cell_row_bytes() + flux_bytes);
         char* scratch_start = held ? mesh_->scratch(flux_bytes).data() : base + cell_row_bytes();
         double* magnitudes = reinterpret_cast<double*>(scratch_start);
@@ -844,7 +923,9 @@ public:
         base += prim_bytes();
         if (order_ == 1) gradients_ = Gradients(reinterpret_cast<GStore*>(base), n_);
         if (exponent_bytes() > 0) exponents_ = Exponents(reinterpret_cast<std::uint32_t*>(base + gradient_bytes()), n_);
-        if (update_ == Update::per_face) flux_ = FaceFluxes(reinterpret_cast<FluxStore*>(fluxes), faces_);
+        if (update_ == Update::per_face) {
+            flux_ = SplitFluxes{lo_view, FaceFluxes(reinterpret_cast<FluxStore*>(fluxes), hi_faces), split};
+        }
     }
 
     // Stage 1 of a step: per-cell W, sound speed, radius into prims_. Used by: time_step(), step(); feeds sweep().
@@ -1533,6 +1614,7 @@ public:
                         args.neigh = geometry_.neighbour.data();
                         args.mag = active_mags.data();
                         args.cent32 = geometry_.centroid32.extent(0) ? geometry_.centroid32.data() : nullptr;
+                        args.cent_tan = geometry_.centroid_tan.extent(0) ? geometry_.centroid_tan.data() : nullptr;
                         args.fcen = geometry_.face_centroid.extent(0) ? geometry_.face_centroid.data() : nullptr;
                         args.w_out = Moving ? w_.data() : nullptr;
                         args.g_out = gradients_.data();
@@ -1553,11 +1635,14 @@ public:
                             args.inv[a] = geometry_.box.inverse[a];
                         }
                         const unsigned blocks = static_cast<unsigned>((n_ + 127) / 128);
-                        if (args.cent32 != nullptr)
-                            detail::sweep_lean_cuda_kernel<Moving, P::half, true, G, GStore, gradient_width>
+                        if (args.cent_tan != nullptr)
+                            detail::sweep_lean_cuda_kernel<Moving, P::half, 2, G, GStore, gradient_width>
+                                <<<blocks, 128, 0, exec_.cuda_stream()>>>(args);
+                        else if (args.cent32 != nullptr)
+                            detail::sweep_lean_cuda_kernel<Moving, P::half, 1, G, GStore, gradient_width>
                                 <<<blocks, 128, 0, exec_.cuda_stream()>>>(args);
                         else
-                            detail::sweep_lean_cuda_kernel<Moving, P::half, false, G, GStore, gradient_width>
+                            detail::sweep_lean_cuda_kernel<Moving, P::half, 0, G, GStore, gradient_width>
                                 <<<blocks, 128, 0, exec_.cuda_stream()>>>(args);
                         ran_cuda = true;
                         if (fuse_dt) {
@@ -2008,8 +2093,9 @@ public:
                     if (magnitude == 0) return State{};
                     const Vec d = geo.separation(o, j);
                     const double d2 = dot(d, d);
-                    const Vec n = d * (1.0 / Kokkos::sqrt(d2));
-                    const Vec fc = geo.face_centroid_of(f);
+                    const double dist = Kokkos::sqrt(d2);
+                    const Vec n = d * (1.0 / dist);
+                    const Vec fc = geo.face_centroid_of(f, d, dist, n);
                     Vec wf{};
                     if constexpr (Moving) wf = face_velocity_from(fc, d, d2, geo.row(w, o), geo.row(w, j));
                     State L, R;
@@ -2090,8 +2176,9 @@ public:
                     if (magnitude == 0) return State{};
                     const Vec d = this->geo.separation(o, j);
                     const double d2 = dot(d, d);
-                    const Vec n = d * (1.0 / Kokkos::sqrt(d2));
-                    const Vec fc = this->geo.face_centroid_of(f);
+                    const double dist = Kokkos::sqrt(d2);
+                    const Vec n = d * (1.0 / dist);
+                    const Vec fc = this->geo.face_centroid_of(f, d, dist, n);
                     const Vec wf = FaceFlux<1, true>::face_velocity_from(fc, d, d2, velocity(o), velocity(j));
                     const State L = pass_side(o, fc - this->geo.row(this->geo.centroid, o), fallbacks_o);
                     const State R = pass_side(j, fc - d - this->geo.row(this->geo.centroid, j), fallbacks_j);
@@ -2268,10 +2355,16 @@ public:
             old_faces_pinned_ = false;
             const std::size_t old_bytes = sizeof(OldFace) * static_cast<std::size_t>(old_cap);
             if constexpr (detail::has_pin_tail<Mesh>::value) {
-                // Headroom covers move() + update_cells() (~229 B/cell) and fused mag + F for grad16f (~223 B/cell).
+                // Headroom covers compact_rings (~168 B/cell), borrow_pyramid (~72 B/cell with cells_inc_tmp in tets_.centre),
+                // and hi flux rows (~146 B/cell with lo flux rows in tets_.centre), enabling single-pass fused keep_faces!
                 const std::size_t mag_est = (cache_magnitudes_ && !has_scalar_area()) ? sectors(sizeof(double) * static_cast<std::size_t>(old_cap)) : 0;
-                const std::size_t half_f = sectors(sizeof(FluxStore) * V * static_cast<std::size_t>(old_cap / 2 + 1));
-                const std::size_t headroom = std::max<std::size_t>(static_cast<std::size_t>(n_) * 240, mag_est + half_f);
+                std::size_t cbytes = 0;
+                if constexpr (detail::has_centre_scratch<Mesh>::value) cbytes = mesh_->centre_scratch_bytes();
+                const std::size_t fsize = sizeof(FluxStore) * V;
+                const std::size_t cap_lo = std::min<std::size_t>(static_cast<std::size_t>(old_cap), cbytes / fsize);
+                const std::size_t hi_est = sectors(fsize * (static_cast<std::size_t>(old_cap) - cap_lo));
+                const std::size_t base_head = cbytes > 0 ? static_cast<std::size_t>(n_) * 224 : static_cast<std::size_t>(n_) * 240;
+                const std::size_t headroom = std::max<std::size_t>(base_head, mag_est + hi_est);
                 packed = OldFacesBorrowed(reinterpret_cast<OldFace*>(mesh_->pin_tail(old_bytes, headroom).data()), old_cap);
                 old_faces_pinned_ = true;
             } else {
@@ -2512,11 +2605,16 @@ public:
                     for (int v = 0; v < V; ++v) q(i, v) -= dt * sum[v];
                 });
         }
-        // Fused multi-chunk fluxes_one_pass: writes mag at [0, mag_bytes) and F at [mag_bytes, mag_bytes + row_bytes)
-        // in 1 chunk (grad16f / 2D) or 2-3 non-overlapping chunks (grad16) without overwriting unread OldFace entries.
+        // Fused fluxes_one_pass: lo faces [0, cap_lo) go to dead tets_.centre; hi faces [cap_lo, new_faces) go to mesh scratch
+        // below OldFace, fitting in a single fused pass with keep_faces on production grad16 (0 unpin, 0 extra keep_faces launch!).
         const std::size_t mag_bytes = keep ? sectors(sizeof(double) * static_cast<std::size_t>(new_faces)) : 0;
         const std::size_t fsize = sizeof(FluxStore) * V;
-        const std::size_t row_bytes = sectors(fsize * static_cast<std::size_t>(new_faces));
+        int cap_lo = 0;
+        if constexpr (detail::has_centre_scratch<Mesh>::value) {
+            if (mesh_) cap_lo = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(new_faces),
+                                                                       mesh_->centre_scratch_bytes() / fsize));
+        }
+        const std::size_t hi_row_bytes = sectors(fsize * static_cast<std::size_t>(new_faces - cap_lo));
         std::size_t offset_old = 0;
         bool was_pinned = false;
         bool can_fuse_keep = false;
@@ -2524,11 +2622,11 @@ public:
             if (old_faces_pinned_) {
                 const char* pool_start = mesh_->scratch(0).data();
                 offset_old = static_cast<std::size_t>(reinterpret_cast<const char*>(packed.data()) - pool_start);
-                if (mag_bytes + row_bytes <= offset_old && new_faces <= old_cap) {
+                if (mag_bytes + hi_row_bytes <= offset_old && new_faces <= old_cap) {
                     can_fuse_keep = true;
                 } else {
-                    if (mesh_->scratch_capacity_bytes() < mag_bytes + row_bytes) {
-                        (void)mesh_->scratch(mag_bytes + row_bytes);
+                    if (mesh_->scratch_capacity_bytes() < mag_bytes + hi_row_bytes) {
+                        (void)mesh_->scratch(mag_bytes + hi_row_bytes);
                         packed = OldFacesBorrowed(reinterpret_cast<OldFace*>(mesh_->pinned_tail().data()), old_cap);
                         pool_start = mesh_->scratch(0).data();
                         offset_old = static_cast<std::size_t>(reinterpret_cast<const char*>(packed.data()) - pool_start);
@@ -2551,8 +2649,10 @@ public:
             int f_end = new_faces;
             if (was_pinned) {
                 const std::size_t safe = offset_old + sizeof(OldFace) * static_cast<std::size_t>(f_start);
-                if (mag_bytes + fsize * static_cast<std::size_t>(new_faces) > safe) {
-                    f_end = static_cast<int>((safe - mag_bytes) / fsize);
+                if (mag_bytes + hi_row_bytes > safe) {
+                    const std::size_t room_hi = safe > mag_bytes ? (safe - mag_bytes) / fsize : 0;
+                    f_end = static_cast<int>(std::min<std::size_t>(static_cast<std::size_t>(new_faces),
+                                                                   static_cast<std::size_t>(F.split) + room_hi));
                     if (f_end <= f_start) f_end = f_start + 1;
                 }
             }
@@ -2561,14 +2661,20 @@ public:
                 "hydro::fluxes_one_pass", Kokkos::RangePolicy<ExecSpace>(exec_, f_start, f_end), KOKKOS_LAMBDA(int f) {
                     int fallbacks = 0;
                     const int o = geo.owner_of(f), j = geo.neighbour_of(f);
-                    const Vec fc = geo.face_centroid_of(f), d = geo.separation(o, j);
-                    Vec a{};
+                    const Vec d = geo.separation(o, j);
+                    Vec a{}, fc{};
                     const bool scalar_a = !Mesh::float_rows && geo.area_mag.extent(0) != 0;
                     if (scalar_a) {
                         const double m = geo.area_mag(f);
                         const double d2 = dot(d, d);
-                        a = (m != 0.0 && d2 > 0.0) ? d * (m / Kokkos::sqrt(d2)) : Vec{};
+                        if (d2 > 0.0) {
+                            const double dist = Kokkos::sqrt(d2);
+                            const Vec n = d * (1.0 / dist);
+                            a = m != 0.0 ? n * m : Vec{};
+                            fc = geo.face_centroid_of(f, d, dist, n);
+                        }
                     } else {
+                        fc = geo.face_centroid_of(f);
                         a = geo.area_of(f);
                         if (keep) mag(f) = Kokkos::sqrt(dot(a, a));
                     }
@@ -2583,7 +2689,8 @@ public:
                     } else {
                         value = flux.face(o, j, a * 0.5, d, fc, 1.0, fallbacks);
                     }
-                    for (int v = 0; v < V; ++v) F(f, v) = static_cast<FluxStore>(value[v]);
+                    FluxStore* const frow = F.row(f);
+                    for (int v = 0; v < V; ++v) frow[v] = static_cast<FluxStore>(value[v]);
                     if (fallbacks != 0) Kokkos::atomic_add(&counts(0), static_cast<long long>(fallbacks));
                 });
             f_start = f_end;
@@ -2594,6 +2701,17 @@ public:
             old_faces_cap_ = old_cap;
         }
         phase_end(timings, &Timings::fluxes);
+        if (F.split == 0) update_one_pass_impl(F.hi, dt);
+        else update_one_pass_impl(F, dt);
+        if (keep) magnitudes_valid_ = true;
+        prims_ready_ = true;
+        phase_end(timings, &Timings::update);
+    }
+
+    template <class FluxView>
+    void update_one_pass_impl(const FluxView& Fv, double dt) {
+        const Geometry geo = geometry_;
+        const auto q = q_;
         const auto prim = prims_;
         const Gas gas = gas_;
         Kokkos::parallel_for(
@@ -2602,7 +2720,8 @@ public:
                 for (int k = geo.start(i); k < geo.start(i + 1); ++k) {
                     const int f = geo.face_at(k);
                     const double sign = geo.owned_at(k, f, i) ? 1.0 : -1.0;
-                    for (int v = 0; v < V; ++v) sum[v] += sign * static_cast<double>(F(f, v));
+                    const FluxStore* const frow = flux_row(Fv, f);
+                    for (int v = 0; v < V; ++v) sum[v] += sign * static_cast<double>(frow[v]);
                 }
                 State next;
                 for (int v = 0; v < V; ++v) q(i, v) = next[v] = q(i, v) - dt * sum[v];
@@ -2612,9 +2731,6 @@ public:
                 prim(i, V) = sound_speed(W, gas);
                 prim(i, V + 1) = radius(geo.volume(i));
             });
-        if (keep) magnitudes_valid_ = true;
-        prims_ready_ = true;
-        phase_end(timings, &Timings::update);
     }
 
     // LUNA_GCL_TRACE (diagnostic): per step, how far the faces' swept volumes dt * w_f . A are from each cell's volume change,
@@ -2781,45 +2897,55 @@ public:
         const auto F = flux_;
         // Static mesh and moving step's second pass stay on the next step's mesh: update writes next prims directly.
         const bool next_prims = pass == 1 || motion_ == Motion::static_mesh;
-        const auto prim = prims_;
-        const Gas gas = gas_;
         // The magnitudes the next sweep reads: skipped when scalar_areas already stores |area| on the mesh.
         const bool keep = cache_magnitudes_ && !has_scalar_area() && (pass == 1 || (motion_ == Motion::static_mesh && !magnitudes_valid_));
-        const auto mag = magnitudes_;
-        const auto counts = fallback_counts_;
         Kokkos::deep_copy(exec_, Kokkos::subview(fallback_counts_, pass), 0LL);
-        // One face's flux row (and |area| for the next sweep), and one cell's update in list order.
-        const auto flux_body = KOKKOS_LAMBDA(int f) {
-            int fallbacks = 0;
-            double area_mag = 0;
-            const State value = flux(f, fallbacks, fallbacks, area_mag);
-            for (int v = 0; v < V; ++v) F(f, v) = static_cast<FluxStore>(value[v]);
-            if (keep) mag(f) = area_mag;
-            if (fallbacks != 0) Kokkos::atomic_add(&counts(pass), static_cast<long long>(fallbacks));
-        };
-        const auto update_body = KOKKOS_LAMBDA(int i) {
-            State sum{};
-            for (int k = geo.start(i); k < geo.start(i + 1); ++k) {
-                const int f = geo.face_at(k);
-                const double sign = geo.owned_at(k, f, i) ? 1.0 : -1.0;
-                for (int v = 0; v < V; ++v) sum[v] += sign * static_cast<double>(F(f, v));
-            }
-            State next;
-            for (int v = 0; v < V; ++v) q(i, v) = next[v] = q(i, v) - dt * sum[v];
-            if (next_prims) {
-                const double inv = 1.0 / geo.volume(i);
-                const State W = primitive(make_state<D>([&](int v) { return next[v] * inv; }), gas);
-                for (int v = 0; v < V; ++v) prim(i, v) = W[v];
-                prim(i, V) = sound_speed(W, gas);
-                prim(i, V + 1) = radius(geo.volume(i));
-            }
-        };
-        Kokkos::parallel_for("hydro::fluxes", Kokkos::RangePolicy<ExecSpace>(exec_, 0, faces_), flux_body);
-        phase_end(timings, &Timings::fluxes);
-        Kokkos::parallel_for("hydro::update", Kokkos::RangePolicy<ExecSpace>(exec_, 0, n_), update_body);
+        // Dispatch split==0 to flat FaceFluxes (zero branch on Static) and hoist row pointer outside v=0..V-1.
+        if (F.split == 0) apply_per_face_impl(flux, F.hi, dt, next_prims, keep, pass, timings);
+        else apply_per_face_impl(flux, F, dt, next_prims, keep, pass, timings);
         if (keep) magnitudes_valid_ = true;
         prims_ready_ = next_prims;
         phase_end(timings, &Timings::update);
+    }
+
+    template <class Flux, class FluxView>
+    void apply_per_face_impl(const Flux& flux, const FluxView& Fv, double dt, bool next_prims, bool keep, int pass, Timings* timings) {
+        const Geometry geo = geometry_;
+        const auto q = q_;
+        const auto prim = prims_;
+        const Gas gas = gas_;
+        const auto mag = magnitudes_;
+        const auto counts = fallback_counts_;
+        Kokkos::parallel_for(
+            "hydro::fluxes", Kokkos::RangePolicy<ExecSpace>(exec_, 0, faces_), KOKKOS_LAMBDA(int f) {
+                int fallbacks = 0;
+                double area_mag = 0;
+                const State value = flux(f, fallbacks, fallbacks, area_mag);
+                FluxStore* const frow = flux_row(Fv, f);
+                for (int v = 0; v < V; ++v) frow[v] = static_cast<FluxStore>(value[v]);
+                if (keep) mag(f) = area_mag;
+                if (fallbacks != 0) Kokkos::atomic_add(&counts(pass), static_cast<long long>(fallbacks));
+            });
+        phase_end(timings, &Timings::fluxes);
+        Kokkos::parallel_for(
+            "hydro::update", Kokkos::RangePolicy<ExecSpace>(exec_, 0, n_), KOKKOS_LAMBDA(int i) {
+                State sum{};
+                for (int k = geo.start(i); k < geo.start(i + 1); ++k) {
+                    const int f = geo.face_at(k);
+                    const double sign = geo.owned_at(k, f, i) ? 1.0 : -1.0;
+                    const FluxStore* const frow = flux_row(Fv, f);
+                    for (int v = 0; v < V; ++v) sum[v] += sign * static_cast<double>(frow[v]);
+                }
+                State next;
+                for (int v = 0; v < V; ++v) q(i, v) = next[v] = q(i, v) - dt * sum[v];
+                if (next_prims) {
+                    const double inv = 1.0 / geo.volume(i);
+                    const State W = primitive(make_state<D>([&](int v) { return next[v] * inv; }), gas);
+                    for (int v = 0; v < V; ++v) prim(i, v) = W[v];
+                    prim(i, V) = sound_speed(W, gas);
+                    prim(i, V + 1) = radius(geo.volume(i));
+                }
+            });
     }
 
     // Derivatives of a step: a static mesh, order 1 (MUSCL-Hancock), the per-face loop, dt fixed, every gradient policy (double, grad32,
@@ -4384,7 +4510,7 @@ private:
     Kokkos::View<char*, Memory> own_scratch_;  // after release_mesh(): the cell rows and face fluxes
     Gradients gradients_;
     Exponents exponents_;
-    FaceFluxes flux_;
+    SplitFluxes flux_;
     Geometry geometry_;
     MeshStats mesh_stats_;
     // Derivative rows, allocated by the first step_tangent() / step_adjoint() (empty otherwise): tangents of W, g, the face fluxes;
