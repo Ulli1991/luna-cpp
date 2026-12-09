@@ -76,7 +76,8 @@ LW = 2.2  # every curve; connectors, zoom boxes, cell edges and guide lines stay
 STYLE = {"luna": dict(color=LUNA_C, ls="-", marker="o", lw=LW, zorder=2),
          "static": dict(color=STATIC_C, ls="--", marker="s", lw=LW, zorder=2.5),
          "moving": dict(color=MOVING_C, ls="-", marker="^", lw=LW, zorder=3),
-         "two": dict(color=MOVING_C, ls="--", marker="D", lw=LW, zorder=3)}
+         "two": dict(color=MOVING_C, ls="--", marker="D", lw=LW, zorder=3),
+         "onep": dict(color="C4", ls=":", marker="x", lw=LW, zorder=3.4)}
 REF = dict(color="k", lw=LW, zorder=2.7)
 AK = dict(color="k", lw=LW, ls=":", zorder=2.7)
 MS = 6.5      # filled markers
@@ -206,6 +207,9 @@ def report():
             for r in rows}
 
 
+VORTEX_ONEPASS = os.path.join(HERE, "..", "docs", "data", "vortex_3d_onepass_33640877.txt")
+
+
 def vortex_rows():
     out = {}
     for path, keys in ((f"{VORTEX_LOGS}/n-vortex-31920446.out", ("mov", "sta")), (f"{VORTEX_LOGS}/fin-norm-31922276.out", ("tp",))):
@@ -214,6 +218,18 @@ def vortex_rows():
             if m and m.group(1) in keys:
                 g = m.groups()
                 out[g[0], int(g[1])] = ([float(a) for a in g[2:5]], [float(a) for a in g[5:8]])
+    if os.path.exists(VORTEX_ONEPASS):
+        in_grad16 = False
+        for line in open(VORTEX_ONEPASS):
+            if line.startswith("--- "):
+                in_grad16 = "grad16 passes=1" in line
+                continue
+            if not in_grad16:
+                continue
+            m = re.search(r"nx=(\d+):.*\| avg (\S+) (\S+) (\S+) \|.*\| exact0 (\S+) (\S+) (\S+)", line)
+            if m:
+                g = m.groups()
+                out["onep", int(g[0])] = ([float(a) for a in g[1:4]], [float(a) for a in g[4:7]])
     return out
 
 
@@ -467,14 +483,18 @@ def fig_vortex():
         loglog(ax, nx, [rows["sta", n][0][i] for n in nx], "static")
         loglog(ax, nx, [rows["mov", n][0][i] for n in nx], "moving")
         loglog(ax, nx, [rows["tp", n][0][i] for n in nx], "two")
+        if ("onep", nx[0]) in rows:
+            loglog(ax, nx, [rows["onep", n][0][i] for n in nx], "onep", mew=1.8, ms=MS + 1.0)
         fixed_x(ax, nx)
         ax.set_xlim(26, 310)
         ax.set_xlabel(r"$n_x$")
         ax.set_ylabel(ylabel)
-    axes[0].legend(handles=[key("luna", "LUNA MC", True), plt.Line2D([], [], color=LUNA_C, ls="--", lw=LW, marker="o", ms=MS, label="LUNA MC, point start"),
-                            key("static", "static", True), key("moving", "moving, one flux (removed)", True), key("two", "moving", True),
-                            rkey(r"$O(h)$ floor", dict(color="k", ls=":", lw=LW))], **LEGEND, ncol=2)
-    axes[0].set_ylim(top=axes[0].get_ylim()[1] * 9)
+    handles = [key("luna", "LUNA MC", True), plt.Line2D([], [], color=LUNA_C, ls="--", lw=LW, marker="o", ms=MS, label="LUNA MC, point start"),
+               key("static", "static", True), key("moving", "moving, 1-flux (removed)", True), key("two", "moving, 2-pass", True),
+               plt.Line2D([], [], color="C4", ls=":", lw=LW, marker="x", mew=1.8, ms=MS + 1.0, label="moving, 1-pass ALE"),
+               rkey(r"$O(h)$ floor", dict(color="k", ls=":", lw=LW))]
+    axes[0].legend(handles=handles, loc="upper right", fontsize=LABEL - 1, ncol=2, columnspacing=0.9, handlelength=1.6)
+    axes[0].set_ylim(top=axes[0].get_ylim()[1] * 14)
     save(fig, "vortex_3d")
 
 
@@ -963,15 +983,16 @@ def fig_sedov_mesh():
     save(fig, "sedov3d_mesh")
 
 
-SCAN_1GPU = os.path.join(HERE, "..", "docs", "data", "scan_1gpu_33201632.csv")  # one A100, docs/measurements.md ("1-GPU scan")
+SCAN_1GPU = os.path.join(HERE, "..", "docs", "data", "scan_1gpu_33661851.csv")  # one A100, docs/measurements.md ("1-GPU scan")
 
 
 def scan_1gpu():
     """The 1-GPU scan: {(mode, precision): {side: (G cell updates/s or None, peak GB or None)}}, from docs/data."""
     scan = defaultdict(dict)
     for row in csv.DictReader(open(SCAN_1GPU)):
-        scan[row["mode"], row["precision"]][int(row["size"])] = (float(row["gps"]) if row["gps"] else None,
-                                                                  float(row["gb"]) if row["gb"] else None)
+        gps = float(row["gps"]) if row["gps"] and float(row["gps"]) > 0 else None
+        gb = float(row["gb"]) if row["gb"] and float(row["gb"]) > 0 else None
+        scan[row["mode"], row["precision"]][int(row["size"])] = (gps, gb)
     return scan
 
 
@@ -984,35 +1005,36 @@ def scan_curve(ax, scan, key, field, **style):
 
 def fig_throughput():
     """Throughput and peak memory against resolution on one A100: luna-cpp's fixed grid, static and moving Voronoi meshes
-    (FP64 solid, the default grad16 dashed) and LUNA (Pallas, FP64), from the 1-GPU scan."""
+    (FP64 solid, the default grad16 dashed, 1-pass ALE dash-dot) and LUNA (Pallas, FP64), from the 1-GPU scan."""
     scan = scan_1gpu()
     sides = sorted({s for v in scan.values() for s in v})
     fig, (top, low) = plt.subplots(2, 1, figsize=(WIDTH, FIGSIZE[1] * 1.45), sharex=True, gridspec_kw=dict(height_ratios=(3, 1.25), hspace=0))
     curves = ((("grid", "FP64"), "C3", "-", "P", "fixed grid (FP64)"), (("luna", "FP64"), LUNA_C, "-", "o", "LUNA (Pallas, FP64)"),
               (("static", "double"), STATIC_C, "-", "s", "static Voronoi mesh (FP64)"),
               (("static", "grad16"), STATIC_C, "--", "s", "static, default grad16"),
-              (("moving", "double"), MOVING_C, "-", "D", "moving Voronoi mesh, whole step (FP64)"),
-              (("moving", "grad16"), MOVING_C, "--", "D", "moving, default grad16"))
+              (("moving", "double"), MOVING_C, "-", "D", "moving Voronoi mesh, 2-pass (FP64)"),
+              (("moving", "grad16"), MOVING_C, "--", "D", "moving, 2-pass grad16 (default)"),
+              (("moving1p", "grad16"), "C4", "-.", "^", "moving, 1-pass ALE (grad16)"))
     for key, color, ls, marker, label in curves:
         style = dict(color=color, ls=ls, marker=marker, lw=LW, ms=MS)
         scan_curve(top, scan, key, 0, label=label, **style)
         scan_curve(low, scan, key, 1, **style)
     top.set_ylabel("G cell updates/s")
-    top.set_ylim(0.012, 5)
-    top.legend(loc="lower right", ncol=2, fontsize=LABEL, columnspacing=1.5)
+    top.set_ylim(0.012, 5.5)
+    top.legend(loc="lower right", ncol=2, fontsize=LABEL - 0.5, columnspacing=1.2)
     low.axhline(42.4, color="0.6", lw=0.8, ls=":")  # the A100's memory
     low.set_ylabel("peak GB")
     low.set_xlabel("cells")
     low.set_xticks([s ** 3 for s in sides], [f"${s}^3$" for s in sides])
     low.minorticks_off()
-    low.set_ylim(0.02, 80)
+    low.set_ylim(0.004, 80)
     save(fig, "throughput_scaling")
 
 
 def fig_throughput_precision():
     """Each precision option of the static and the moving step on one A100, with LUNA FP64, from the 1-GPU scan."""
     scan = scan_1gpu()
-    sides = sorted({s for v in scan.values() for s in v})
+    sides = sorted({s for (m, _), v in scan.items() if m in ("static", "moving", "luna") for s in v})
     presets = (("double", "double (FP64)", "k", "-", "o"), ("grad32", "grad32", "C1", "-", "s"),
                ("grad16", "grad16 (default)", "C2", "--", "^"), ("single", "single", "C4", "-.", "v"))
     fig, axes = plt.subplots(2, 2, figsize=(WIDTH, FIGSIZE[1] * 1.45), sharex=True, sharey="row", gridspec_kw=dict(height_ratios=(3, 1.25), hspace=0, wspace=0))
@@ -1022,6 +1044,10 @@ def fig_throughput_precision():
             style = dict(color=color, ls=ls, marker=marker, lw=LW, ms=MS)
             scan_curve(top, scan, (mode, preset), 0, label=label, **style)
             scan_curve(low, scan, (mode, preset), 1, **style)
+        if mode == "moving" and ("moving1p", "grad16") in scan:
+            style = dict(color="C3", ls=":", marker="D", lw=LW, ms=MS)
+            scan_curve(top, scan, ("moving1p", "grad16"), 0, label="1-pass ALE (grad16)", **style)
+            scan_curve(low, scan, ("moving1p", "grad16"), 1, **style)
         style = dict(color=LUNA_C, marker="x", lw=LW, ms=MS)
         scan_curve(top, scan, ("luna", "FP64"), 0, label="LUNA FP64", **style)
         scan_curve(low, scan, ("luna", "FP64"), 1, **style)
@@ -1030,11 +1056,12 @@ def fig_throughput_precision():
         low.set_xlabel("cells")
         low.set_xticks([s ** 3 for s in sides], [f"${s}^3$" for s in sides])
         low.minorticks_off()
-    axes[0, 0].set_ylim(0.012, 3)
+    axes[0, 0].set_ylim(0.012, 3.5)
     axes[1, 0].set_ylim(0.02, 80)
     axes[0, 0].set_ylabel("G cell updates/s")
     axes[1, 0].set_ylabel("peak GB")
-    axes[0, 0].legend(loc="lower right", ncol=2, fontsize=LABEL, columnspacing=1.2)
+    handles, labels = axes[0, 1].get_legend_handles_labels()
+    axes[0, 0].legend(handles, labels, loc="lower right", ncol=2, fontsize=LABEL - 0.5, columnspacing=1.0)
     save(fig, "throughput_precision")
 
 

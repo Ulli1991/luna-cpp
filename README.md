@@ -11,7 +11,7 @@ BSD 3-Clause, see [LICENSE](LICENSE).
 ## Where it stands
 
 - **Accuracy:** on shocks and contacts the moving mesh often beats LUNA at the same resolution, because cells follow the gas: sharper contacts on Sod, a smaller error on Shu-Osher and Woodward-Colella, and Sedov's low-density centre resolved down to 10⁻³ where fixed grids stop near 10⁻². On smooth flow the static mesh matches LUNA, and the moving mesh is second order in 3D, 2D and 1D.
-- **Speed:** in 2D and 3D LUNA is faster per cell update, by 2 to 6 times on the static hydro and more on the moving step (in 3D 4.8 times per cell and 1.8 times per face, static `grad16` against LUNA FP64 at 256³); in 1D the two are level, and ours is faster below 4M cells. The moving mesh needs fewer steps (925 against LUNA's 4035 on Sedov at 256³), but not enough fewer to win on GPU time yet.
+- **Speed:** in 2D and 3D LUNA is faster per cell update than the Voronoi modes (in 3D 5.2 times per cell and 1.9 times per face, static `grad16` against LUNA FP64 at 256³), while the fixed-grid CUDA kernel runs at 2.66 G cell updates/s at 256³ and stays flat to 512³ (2.63 G cell updates/s); in 1D the two are level, and ours is faster below 4M cells. The moving mesh needs fewer steps (925 against LUNA's 4035 on Sedov at 256³), but not enough fewer to win on GPU time yet.
 - **Scale:** 256³ cells fit on one 40 GB A100, moving or static.
 
 ## Install and build
@@ -280,7 +280,7 @@ The error of the instability's growth against the published reference curve, for
 
 ![3D Yee vortex](docs/figures/vortex_3d.png)
 
-A smooth isentropic vortex carried for ten time units, the standard test of order on smooth flow. With a single flux at the half step (removed) the moving mesh was first order; on both meshes it reaches order 2.2, then 1.5, close to static.
+A smooth isentropic vortex carried for ten time units, the standard test of order on smooth flow. With a single flux at the half step (removed) the moving mesh was first order; on both meshes (2-pass RK2) and with the 1-pass ALE step (`grad16`, avg $L_1(\rho)$ 2.98e-3 → 4.42e-4 → 9.73e-5 → 3.40e-5) it reaches order 2.2, then 1.5, close to static.
 
 ### Sedov blast
 
@@ -308,28 +308,30 @@ A slice through the 3D mesh at 1e4 yr. The moving cells gather in the shell and 
 
 ## Speed
 
-Every mode on one A100 40 GB (node ravg1079, SM clock 1305 MHz), Sedov 3D, 40 steps, the median step; luna-cpp main ceb5bdb on voronoi-cpp c057c98, every speed in one job (33201632, 2026-12-01). The Voronoi modes in FP64 (`--precision=double`) and in their default `grad16` (double, with float gradients stored as FP16); the fixed grid in FP64. LUNA (MC, HLLC, its Pallas kernel, FP64; the median of its 10-step windows after the first, which holds the compile) in the same job. G cell updates per second, a cell update being one whole step of one cell. Peak memory in GB of 10⁹ bytes: ours from `--memory` (the peak of all arrays the code allocates during the steps; job 33201134, same node), the fixed grid's from nvidia-smi (memory in use, CUDA context included, sampled each second, so only the runs long enough to sample), LUNA's what JAX reports in use (printed in GiB, converted). Data: [docs/data/scan_1gpu_33201632.csv](docs/data/scan_1gpu_33201632.csv).
+Every mode on one A100 40 GB (SM clock 1305 MHz), Sedov 3D, 40 steps, the median step; luna-cpp main `b9072c5` on voronoi-cpp `e750bd0` and LUNA `920df2b`, every speed in one job (33661851, 2026-12-09). The Voronoi modes in FP64 (`--precision=double`) and in their default `grad16` (double, with float gradients stored as FP16); the fixed grid in FP64 (also flat at 384³: 2.59 G cell updates/s, 9.10 GB; and 512³: 2.63 G cell updates/s, 21.5 GB). LUNA (MC, HLLC, its Pallas kernel, FP64; the median of its 10-step windows after the first, which holds the compile) in the same job. G cell updates per second, a cell update being one whole step of one cell. Peak memory in GB of 10⁹ bytes: ours from `--memory` (the peak of all arrays the code allocates during the steps), LUNA's what JAX reports in use (printed in GiB, converted). Data: [docs/data/scan_1gpu_33661851.csv](docs/data/scan_1gpu_33661851.csv).
 
 | G cell updates/s | 32³ | 64³ | 128³ | 192³ | 256³ |
 |---|---|---|---|---|---|
-| fixed grid, FP64 | 0.596 | 1.51 | 1.90 | 1.96 | 1.91 |
-| static Voronoi mesh, FP64 | 0.110 | 0.166 | 0.192 | 0.192 | 0.197 |
-| static Voronoi mesh, `grad16` (default) | 0.118 | 0.197 | 0.219 | 0.219 | 0.223 |
-| moving Voronoi mesh, whole step, FP64 | 0.0235 | 0.0630 | 0.0848 | 0.0865 | 0.0888 |
-| moving Voronoi mesh, whole step, `grad16` (default) | 0.0241 | 0.0694 | 0.0956 | 0.0981 | 0.1008 |
-| LUNA, FP64 | 0.049 | 0.317 | 0.879 | 1.03 | 1.06 |
-| **peak GB**, fixed grid | | | | 1.96 | 3.91 |
+| fixed grid, FP64 | 0.615 | 1.68 | 2.40 | 2.62 | 2.66 |
+| static Voronoi mesh, FP64 | 0.121 | 0.166 | 0.183 | 0.182 | 0.186 |
+| static Voronoi mesh, `grad16` (default) | 0.164 | 0.234 | 0.264 | 0.266 | 0.271 |
+| moving Voronoi mesh, 2-pass, FP64 | 0.0245 | 0.0634 | 0.0842 | 0.0862 | 0.0884 |
+| moving Voronoi mesh, 2-pass, `grad16` (default) | 0.0258 | 0.0772 | 0.109 | 0.113 | 0.116 |
+| moving Voronoi mesh, 1-pass ALE, `grad16` | 0.0241 | 0.0797 | 0.120 | 0.126 | 0.129 |
+| LUNA, FP64 | 0.051 | 0.328 | 1.04 | 1.34 | 1.40 |
+| **peak GB**, fixed grid | 0.006 | 0.043 | 0.34 | 1.14 | 2.70 |
 | **peak GB**, static, FP64 / `grad16` | 0.039 / 0.036 | 0.31 / 0.29 | 2.51 / 2.32 | 8.49 / 7.83 | 20.1 / 18.6 |
-| **peak GB**, moving, FP64 / `grad16` | 0.074 / 0.071 | 0.59 / 0.57 | 4.71 / 4.52 | 15.9 / 15.3 | 37.7 / 36.2 |
-| **peak GB**, LUNA | | 0.03 | 0.21 | 0.57 | 1.34 |
+| **peak GB**, moving 2-pass, FP64 / `grad16` | 0.064 / 0.061 | 0.51 / 0.49 | 4.08 / 3.89 | 13.8 / 13.1 | 32.6 / 31.1 |
+| **peak GB**, moving 1-pass ALE, `grad16` | 0.064 | 0.51 | 4.06 | 13.7 | 32.5 |
+| **peak GB**, LUNA | | 0.04 | 0.32 | 0.85 | 2.02 |
 
-Per cell that is 2247 B moving and 1199 B static in FP64, 2155 and 1107 B in `grad16`, the same at every size from 128³; LUNA 80 B at 256³. All luna-cpp modes are flat from 128³ up; LUNA saturates from 192³. The fixed grid's row and LUNA's row are not like for like: ours is the default build (FMA contraction) with minmod, LUNA's runs MC, and the two are timed differently. Like for like, the fixed grid runs 1.72 times LUNA with minmod and 1.73 times with MC at 256³; see the fixed-grid section above. That comparison uses our bit-exact build against LUNA FP64 with the same limiter, the same job and node, alternating rounds and the median step. LUNA's MC rate there is 0.98 G at 256³, against 1.06 here, which takes the median of its 10-step windows on another node. Per face the Voronoi gap is smaller: a LUNA cell has 3 faces of its own, ours 7.95, so the static hydro runs 1.53 G face fluxes/s at 128³ in FP64 (1.74 in `grad16`) against LUNA's 2.64 G, 58 % (66 %) of its rate. Moving Sedov 128³ takes 8.23 GPU seconds to 1e4 yr in `grad16` (349 steps, job 32906612 on voronoi-cpp 7da61fb; 8.68 on 1741a1a, job 32575043).
+Per cell that is 1944 B moving (2-pass) and 1199 B static in FP64, 1852 B (2-pass) / 1938 B (1-pass ALE) moving and 1107 B static in `grad16`, the same at every size from 128³; fixed grid 161 B/cell (2.63 G cell updates/s and 21.5 GB at 512³); LUNA 120 B at 256³. All luna-cpp modes are flat from 128³ up; LUNA saturates from 192³. The fixed grid's row and LUNA's row are not like for like: ours is the default build (FMA contraction) with minmod, LUNA's runs MC, and the two are timed differently. Like for like, the fixed grid runs 1.72 times LUNA with minmod and 1.73 times with MC at 256³; see the fixed-grid section above. Per face the Voronoi gap is smaller: a LUNA cell has 3 faces of its own, ours 7.95, so the static hydro runs 1.48 G face fluxes/s at 256³ in FP64 (2.16 in `grad16`) against LUNA's 4.20 G, 35 % (51 %) of its rate. Moving Sedov 128³ takes 8.23 GPU seconds to 1e4 yr in `grad16` (349 steps, job 32906612 on voronoi-cpp 7da61fb; 8.68 on 1741a1a, job 32575043).
 
 ### Against resolution
 
 ![Throughput against resolution](docs/figures/throughput_scaling.png)
 
-The table above as a plot: FP64 solid, the default `grad16` dashed; peak memory below, the A100's 40 GiB dotted. Below 64³ the fixed cost per step dominates. Drawn by `scripts/make_figures.py throughput_scaling`.
+The table above as a plot: FP64 solid, the default `grad16` dashed, 1-pass ALE dash-dot; peak memory below, the A100's 40 GiB dotted. Below 64³ the fixed cost per step dominates. Drawn by `scripts/make_figures.py throughput_scaling`.
 
 ### Precision options
 
@@ -339,12 +341,13 @@ Each precision option of the static and the moving step against size, in the sam
 
 | gain against double | 32³ | 64³ | 128³ | 192³ | 256³ |
 |---|---|---|---|---|---|
-| static, `grad32` | +6 % | +16 % | +11 % | +11 % | +11 % |
-| static, `grad16` (default) | +8 % | +18 % | +14 % | +14 % | +13 % |
-| static, `single` | +14 % | +33 % | +26 % | +25 % | +25 % |
-| moving, `grad32` | +1 % | +8 % | +10 % | +11 % | +11 % |
-| moving, `grad16` (default) | +3 % | +10 % | +13 % | +13 % | +14 % |
-| moving, `single` | +5 % | +21 % | +24 % | +25 % | +24 % |
+| static, `grad32` | +25 % | +34 % | +38 % | +39 % | +39 % |
+| static, `grad16` (default) | +36 % | +41 % | +45 % | +46 % | +46 % |
+| static, `single` | +33 % | +56 % | +59 % | +59 % | +59 % |
+| moving, `grad32` | +3 % | +18 % | +23 % | +24 % | +25 % |
+| moving, `grad16` (default) | +6 % | +22 % | +30 % | +31 % | +31 % |
+| moving, `single` | +6 % | +30 % | +40 % | +42 % | +43 % |
+| moving, 1-pass ALE, `grad16` | -2 % | +26 % | +42 % | +46 % | +46 % |
 
 None of ours is FP32 throughout. `grad32` leaves the error against exact solutions unchanged to four digits on every test checked, and so does `grad16` (92 B/cell less than double moving, 92 B/cell static). `single` (float gradients, fluxes and Riemann solve, double geometry) is about 10 % faster than `grad16` with the same Sedov, vortex and 1e-3 sound-wave errors, but a sound wave of amplitude 1e-6 is lost in its rounding; it stays an option (docs/measurements.md).
 
