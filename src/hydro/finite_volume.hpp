@@ -61,6 +61,29 @@ struct has_pin_tail<M, std::void_t<decltype(std::declval<M&>().pin_tail(std::siz
                                             std::declval<const M&>().scratch_capacity_bytes())>> : std::true_type {};
 
 #if defined(KOKKOS_ENABLE_CUDA)
+// Monotonic IEEE-754 double <-> uint64 key for lock-free device atomicMin of dt. Used by: sweep_lean_cuda_kernel.
+KOKKOS_INLINE_FUNCTION unsigned long long sweep_order_key(double x) {
+    if (x != x) x = -Kokkos::Experimental::infinity_v<double>;
+    const auto b = Kokkos::bit_cast<unsigned long long>(x);
+    return (b >> 63) ? ~b : (b | (1ULL << 63));
+}
+KOKKOS_INLINE_FUNCTION double sweep_from_order_key(unsigned long long k) {
+    return Kokkos::bit_cast<double>((k >> 63) ? (k & ~(1ULL << 63)) : ~k);
+}
+__device__ inline double sweep_block_min_128(double x) {
+    __shared__ double low[4];
+    const int t = static_cast<int>(threadIdx.x);
+    for (int off = 16; off > 0; off >>= 1) x = fmin(x, __shfl_down_sync(0xffffffffu, x, off));
+    if ((t & 31) == 0) low[t >> 5] = x;
+    __syncthreads();
+    if (t < 4) {
+        x = low[t];
+        x = fmin(x, __shfl_down_sync(0xfu, x, 2));
+        x = fmin(x, __shfl_down_sync(0xfu, x, 1));
+    }
+    return x;
+}
+
 template <class GStore>
 struct SweepCudaArgs {
     int n, pos_stride, cen_stride, fcen_stride;
@@ -77,239 +100,298 @@ struct SweepCudaArgs {
     double* __restrict__ w_out;
     GStore* __restrict__ g_out;
     std::uint32_t* __restrict__ exp_out;
+    unsigned long long* dt_key;
+    double courant;
     double side[3], inv[3];
 };
 
-// Direct raw-pointer 3D order-1 Sweep CUDA kernel: zero Kokkos View register fat, in-place Cholesky + b->grad,
-// __ldg() neighbor gathers, __launch_bounds__(128, 4) -> 128 regs, 0 stack, 16 warps/SM, full 192 KB L1, 0-ULP!
+// Direct raw-pointer 3D order-1 Sweep CUDA kernel: fused 1-div FaceStep+CellStep dt reduction (deletes hydro::time_step),
+// streamed Wj loads, root-free LDL^T, __launch_bounds__(128, 4) -> 0 stack, full L1.
 template <bool Moving, bool HalfGrad, bool UseCent32, class G, class GStore, int GradW>
 __global__ void __launch_bounds__(128, 4) sweep_lean_cuda_kernel(SweepCudaArgs<GStore> P) {
     const int i = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
-    if (i >= P.n) return;
-    constexpr bool exact = std::is_same_v<G, double>;
-    double Wi[5];
-    #pragma unroll
-    for (int v = 0; v < 5; ++v) Wi[v] = __ldg(&P.prim[static_cast<long>(i) * 7 + v]);
-    const long pi = static_cast<long>(i) * P.pos_stride;
-    const long ci_idx = static_cast<long>(i) * P.cen_stride;
-    const double xi = __ldg(&P.pos[pi + 0]), yi = __ldg(&P.pos[pi + 1]), zi = __ldg(&P.pos[pi + 2]);
-    const double ci0 = __ldg(&P.cen[ci_idx + 0]), ci1 = __ldg(&P.cen[ci_idx + 1]), ci2 = __ldg(&P.cen[ci_idx + 2]);
-
-    double surface = 0.0, smallest_face = Kokkos::Experimental::infinity_v<double>;
-    double max_angle = 0.0, best_num = 0.0, best_den = 1.0;
-    G lo[5], hi[5];
-    #pragma unroll
-    for (int v = 0; v < 5; ++v) {
-        lo[v] = Kokkos::Experimental::finite_max_v<G>;
-        hi[v] = -Kokkos::Experimental::finite_max_v<G>;
-    }
-    G m00 = 0, m01 = 0, m02 = 0, m03 = 0, m11 = 0, m12 = 0, m13 = 0, m22 = 0, m23 = 0, m33 = 0;
-    G b[5][4] = {};
-
-    const int first = __ldg(&P.start[i]), end = __ldg(&P.start[i + 1]);
-    int cf_next = first < end ? __ldg(&P.face[first]) : 0;
-    int f_next = tet_mesh::list_face(cf_next);
-    int j_next = first < end ? (cf_next >= 0 ? __ldg(&P.neigh[f_next]) : __ldg(&P.owner[f_next])) : 0;
-
-    for (int k = first; k < end; ++k) {
-        const int f = f_next, j = j_next;
-        if (k + 1 < end) {
-            cf_next = __ldg(&P.face[k + 1]);
-            f_next = tet_mesh::list_face(cf_next);
-            j_next = cf_next >= 0 ? __ldg(&P.neigh[f_next]) : __ldg(&P.owner[f_next]);
-        }
-        double Wj[5];
+    double dt_low = Kokkos::Experimental::infinity_v<double>;
+    if (i < P.n) {
+        constexpr bool exact = std::is_same_v<G, double>;
+        double Wi[5];
         #pragma unroll
-        for (int v = 0; v < 5; ++v) Wj[v] = __ldg(&P.prim[static_cast<long>(j) * 7 + v]);
-        const long pj = static_cast<long>(j) * P.pos_stride;
-        const long cj_idx = static_cast<long>(j) * P.cen_stride;
-        const double dx = tet_mesh::wrap(__ldg(&P.pos[pj + 0]) - xi, P.side[0], P.inv[0]);
-        const double dy = tet_mesh::wrap(__ldg(&P.pos[pj + 1]) - yi, P.side[1], P.inv[1]);
-        const double dz = tet_mesh::wrap(__ldg(&P.pos[pj + 2]) - zi, P.side[2], P.inv[2]);
-        const double magnitude = __ldg(&P.mag[f]);
-        surface += magnitude;
-        smallest_face = fmin(smallest_face, magnitude);
-        if constexpr (Moving) {
-            const double d2 = dx * dx + dy * dy + dz * dz;
-            if (d2 > 0.0 && magnitude * best_den >= (1.0 - 1e-12) * (best_num * d2)) {
-                const double angle = sqrt(magnitude / M_PI) / (0.5 * sqrt(d2));
-                if (angle > max_angle) {
-                    max_angle = angle;
-                    best_num = magnitude;
-                    best_den = d2;
-                }
-            }
-        }
-        const G x1 = static_cast<G>(dx + __ldg(&P.cen[cj_idx + 0]) - ci0);
-        const G x2 = static_cast<G>(dy + __ldg(&P.cen[cj_idx + 1]) - ci1);
-        const G x3 = static_cast<G>(dz + __ldg(&P.cen[cj_idx + 2]) - ci2);
-        const G wf = static_cast<G>(magnitude);
-        const G wx1 = wf * x1, wx2 = wf * x2, wx3 = wf * x3;
-        m00 += wf;
-        m01 += wx1; m02 += wx2; m03 += wx3;
-        m11 += wx1 * x1; m12 += wx1 * x2; m13 += wx1 * x3;
-        m22 += wx2 * x2; m23 += wx2 * x3;
-        m33 += wx3 * x3;
-        #pragma unroll
-        for (int v = 0; v < 5; ++v) {
-            const double dW = Wj[v] - Wi[v];
-            const G dWg = static_cast<G>(dW);
-            b[v][0] += wf * dWg;
-            b[v][1] += wx1 * dWg;
-            b[v][2] += wx2 * dWg;
-            b[v][3] += wx3 * dWg;
-            const G val = exact ? static_cast<G>(Wj[v]) : dWg;
-            lo[v] = Kokkos::fmin(lo[v], val);
-            hi[v] = Kokkos::fmax(hi[v], val);
-        }
-    }
+        for (int v = 0; v < 5; ++v) Wi[v] = __ldg(&P.prim[static_cast<long>(i) * 7 + v]);
+        const double cs_i = __ldg(&P.prim[static_cast<long>(i) * 7 + 5]);
+        const double r_i = __ldg(&P.prim[static_cast<long>(i) * 7 + 6]);
+        const long pi = static_cast<long>(i) * P.pos_stride;
+        const long ci_idx = static_cast<long>(i) * P.cen_stride;
+        const double xi = __ldg(&P.pos[pi + 0]), yi = __ldg(&P.pos[pi + 1]), zi = __ldg(&P.pos[pi + 2]);
+        const double ci0 = __ldg(&P.cen[ci_idx + 0]), ci1 = __ldg(&P.cen[ci_idx + 1]), ci2 = __ldg(&P.cen[ci_idx + 2]);
 
-    const double tiny = 1e-6 * surface;
-    const bool any_tiny = smallest_face < tiny;
-    if (any_tiny) {
+        double surface = 0.0, smallest_face = Kokkos::Experimental::infinity_v<double>;
+        double max_angle = 0.0, best_num = 0.0, best_den = 1.0;
+        G lo[5], hi[5];
         #pragma unroll
         for (int v = 0; v < 5; ++v) {
             lo[v] = Kokkos::Experimental::finite_max_v<G>;
             hi[v] = -Kokkos::Experimental::finite_max_v<G>;
         }
+        G m00 = 0, m01 = 0, m02 = 0, m03 = 0, m11 = 0, m12 = 0, m13 = 0, m22 = 0, m23 = 0, m33 = 0;
+        G b[5][4] = {};
+
+        const int first = __ldg(&P.start[i]), end = __ldg(&P.start[i + 1]);
+        int cf_next = first < end ? __ldg(&P.face[first]) : 0;
+        int f_next = tet_mesh::list_face(cf_next);
+        int j_next = first < end ? (cf_next >= 0 ? __ldg(&P.neigh[f_next]) : __ldg(&P.owner[f_next])) : 0;
+
         for (int k = first; k < end; ++k) {
-            const int cf = __ldg(&P.face[k]);
-            const int f = tet_mesh::list_face(cf);
-            if (__ldg(&P.mag[f]) < tiny) continue;
-            const int j = cf >= 0 ? __ldg(&P.neigh[f]) : __ldg(&P.owner[f]);
+            const int cf = cf_next, f = f_next, j = j_next;
+            if (k + 1 < end) {
+                cf_next = __ldg(&P.face[k + 1]);
+                f_next = tet_mesh::list_face(cf_next);
+                j_next = cf_next >= 0 ? __ldg(&P.neigh[f_next]) : __ldg(&P.owner[f_next]);
+            }
+            const long pj = static_cast<long>(j) * P.pos_stride;
+            const long cj_idx = static_cast<long>(j) * P.cen_stride;
+            const double dx = tet_mesh::wrap(__ldg(&P.pos[pj + 0]) - xi, P.side[0], P.inv[0]);
+            const double dy = tet_mesh::wrap(__ldg(&P.pos[pj + 1]) - yi, P.side[1], P.inv[1]);
+            const double dz = tet_mesh::wrap(__ldg(&P.pos[pj + 2]) - zi, P.side[2], P.inv[2]);
+            const double magnitude = __ldg(&P.mag[f]);
+            surface += magnitude;
+            smallest_face = fmin(smallest_face, magnitude);
+            const double d2 = dx * dx + dy * dy + dz * dz;
+            if constexpr (Moving) {
+                if (d2 > 0.0 && magnitude * best_den >= (1.0 - 1e-12) * (best_num * d2)) {
+                    const double angle = sqrt(magnitude / M_PI) / (0.5 * sqrt(d2));
+                    if (angle > max_angle) {
+                        max_angle = angle;
+                        best_num = magnitude;
+                        best_den = d2;
+                    }
+                }
+            }
+            const G x1 = static_cast<G>(dx + __ldg(&P.cen[cj_idx + 0]) - ci0);
+            const G x2 = static_cast<G>(dy + __ldg(&P.cen[cj_idx + 1]) - ci1);
+            const G x3 = static_cast<G>(dz + __ldg(&P.cen[cj_idx + 2]) - ci2);
+            const G wf = static_cast<G>(magnitude);
+            const G wx1 = wf * x1, wx2 = wf * x2, wx3 = wf * x3;
+            m00 += wf;
+            m01 += wx1; m02 += wx2; m03 += wx3;
+            m11 += wx1 * x1; m12 += wx1 * x2; m13 += wx1 * x3;
+            m22 += wx2 * x2; m23 += wx2 * x3;
+            m33 += wx3 * x3;
+            double dv_dot_d = 0.0;
+            const long jprim = static_cast<long>(j) * 7;
             #pragma unroll
             for (int v = 0; v < 5; ++v) {
-                const double wjv = __ldg(&P.prim[static_cast<long>(j) * 7 + v]);
-                const G val = exact ? static_cast<G>(wjv) : static_cast<G>(wjv - Wi[v]);
+                const double wjv = __ldg(&P.prim[jprim + v]);
+                const double dW = wjv - Wi[v];
+                if (v == 1) dv_dot_d += dW * dx;
+                else if (v == 2) dv_dot_d += dW * dy;
+                else if (v == 3) dv_dot_d += dW * dz;
+                const G dWg = static_cast<G>(dW);
+                b[v][0] += wf * dWg;
+                b[v][1] += wx1 * dWg;
+                b[v][2] += wx2 * dWg;
+                b[v][3] += wx3 * dWg;
+                const G val = exact ? static_cast<G>(wjv) : dWg;
                 lo[v] = Kokkos::fmin(lo[v], val);
                 hi[v] = Kokkos::fmax(hi[v], val);
             }
+            if (P.dt_key != nullptr && cf >= 0) {
+                const double dist = sqrt(d2);
+                const double cs_j = __ldg(&P.prim[jprim + 5]);
+                const double r_j = __ldg(&P.prim[jprim + 6]);
+#if defined(LUNA_BIT_EXACT)
+                const double vsig = cs_i + cs_j - dv_dot_d / dist;
+                if (vsig > 0.0) dt_low = fmin(dt_low, P.courant * ((dist + fmin(r_i, r_j)) / vsig));
+#else
+                const double num_vsig = (cs_i + cs_j) * dist - dv_dot_d;
+                if (num_vsig > 0.0) dt_low = fmin(dt_low, P.courant * ((dist * (dist + fmin(r_i, r_j))) / num_vsig));
+#endif
+            }
         }
-    }
 
-    if constexpr (Moving) {
-        double fraction = 0.0;
-        if (max_angle > 0.75 * 2.25)
-            fraction = max_angle > 2.25 ? 0.5 : 0.5 * (max_angle - 0.75 * 2.25) / (0.25 * 2.25);
-        const double cd = sqrt(ci0 * ci0 + ci1 * ci1 + ci2 * ci2);
-        const double sc = (cd > 0.0 && fraction > 0.0) ? (fraction * __ldg(&P.prim[static_cast<long>(i) * 7 + 5]) / cd) : 0.0;
-        P.w_out[static_cast<long>(i) * 3 + 0] = Wi[1] + ci0 * sc;
-        P.w_out[static_cast<long>(i) * 3 + 1] = Wi[2] + ci1 * sc;
-        P.w_out[static_cast<long>(i) * 3 + 2] = Wi[3] + ci2 * sc;
-    }
-
-    // In-place Cholesky + solve into b[v][0..2]
-    const G l00 = Kokkos::sqrt(m00);
-    const G l10 = m01 / l00, l20 = m02 / l00, l30 = m03 / l00;
-    const G l11 = Kokkos::sqrt(m11 - l10 * l10);
-    const G l21 = (m12 - l20 * l10) / l11, l31 = (m13 - l30 * l10) / l11;
-    const G l22 = Kokkos::sqrt(m22 - l20 * l20 - l21 * l21);
-    const G l32 = (m23 - l30 * l20 - l31 * l21) / l22;
-    const G l33 = Kokkos::sqrt(m33 - l30 * l30 - l31 * l31 - l32 * l32);
-    #pragma unroll
-    for (int v = 0; v < 5; ++v) {
-        const G z0 = b[v][0] / l00;
-        const G z1 = (b[v][1] - l10 * z0) / l11;
-        const G z2 = (b[v][2] - l20 * z0 - l21 * z1) / l22;
-        const G z3 = (b[v][3] - l30 * z0 - l31 * z1 - l32 * z2) / l33;
-        const G x3 = z3 / l33;
-        const G x2 = (z2 - l32 * x3) / l22;
-        const G x1 = (z1 - l21 * x2 - l31 * x3) / l11;
-        b[v][0] = x1;
-        b[v][1] = x2;
-        b[v][2] = x3;
-    }
-
-    // Loop 2: face-centroid limiter
-    for (int k = first; k < end; ++k) {
-        const int cf = __ldg(&P.face[k]);
-        const int f = tet_mesh::list_face(cf);
-        if (any_tiny && __ldg(&P.mag[f]) < tiny) continue;
-        double ox, oy, oz;
-        if constexpr (UseCent32) {
-            ox = static_cast<double>(__ldg(&P.cent32[static_cast<long>(f) * 3 + 0]));
-            oy = static_cast<double>(__ldg(&P.cent32[static_cast<long>(f) * 3 + 1]));
-            oz = static_cast<double>(__ldg(&P.cent32[static_cast<long>(f) * 3 + 2]));
-        } else {
-            const long fi = static_cast<long>(f) * P.fcen_stride;
-            ox = __ldg(&P.fcen[fi + 0]);
-            oy = __ldg(&P.fcen[fi + 1]);
-            oz = __ldg(&P.fcen[fi + 2]);
+        const double tiny = 1e-6 * surface;
+        const bool any_tiny = smallest_face < tiny;
+        if (any_tiny) {
+            #pragma unroll
+            for (int v = 0; v < 5; ++v) {
+                lo[v] = Kokkos::Experimental::finite_max_v<G>;
+                hi[v] = -Kokkos::Experimental::finite_max_v<G>;
+            }
+            for (int k = first; k < end; ++k) {
+                const int cf = __ldg(&P.face[k]);
+                const int f = tet_mesh::list_face(cf);
+                if (__ldg(&P.mag[f]) < tiny) continue;
+                const int j = cf >= 0 ? __ldg(&P.neigh[f]) : __ldg(&P.owner[f]);
+                #pragma unroll
+                for (int v = 0; v < 5; ++v) {
+                    const double wjv = __ldg(&P.prim[static_cast<long>(j) * 7 + v]);
+                    const G val = exact ? static_cast<G>(wjv) : static_cast<G>(wjv - Wi[v]);
+                    lo[v] = Kokkos::fmin(lo[v], val);
+                    hi[v] = Kokkos::fmax(hi[v], val);
+                }
+            }
         }
-        if (cf < 0) {
-            const int o = __ldg(&P.owner[f]);
-            const long po = static_cast<long>(o) * P.pos_stride;
-            ox += tet_mesh::wrap(__ldg(&P.pos[po + 0]) - xi, P.side[0], P.inv[0]);
-            oy += tet_mesh::wrap(__ldg(&P.pos[po + 1]) - yi, P.side[1], P.inv[1]);
-            oz += tet_mesh::wrap(__ldg(&P.pos[po + 2]) - zi, P.side[2], P.inv[2]);
+
+        double wx = 0.0, wy = 0.0, wz = 0.0;
+        if constexpr (Moving) {
+            double fraction = 0.0;
+            if (max_angle > 0.75 * 2.25)
+                fraction = max_angle > 2.25 ? 0.5 : 0.5 * (max_angle - 0.75 * 2.25) / (0.25 * 2.25);
+            const double cd = sqrt(ci0 * ci0 + ci1 * ci1 + ci2 * ci2);
+            const double sc = (cd > 0.0 && fraction > 0.0) ? (fraction * cs_i / cd) : 0.0;
+            wx = Wi[1] + ci0 * sc;
+            wy = Wi[2] + ci1 * sc;
+            wz = Wi[3] + ci2 * sc;
+            P.w_out[static_cast<long>(i) * 3 + 0] = wx;
+            P.w_out[static_cast<long>(i) * 3 + 1] = wy;
+            P.w_out[static_cast<long>(i) * 3 + 2] = wz;
         }
-        const G rg0 = static_cast<G>(ox - ci0);
-        const G rg1 = static_cast<G>(oy - ci1);
-        const G rg2 = static_cast<G>(oz - ci2);
+        if (P.dt_key != nullptr) {
+            const double rx = Moving ? (Wi[1] - wx) : Wi[1];
+            const double ry = Moving ? (Wi[2] - wy) : Wi[2];
+            const double rz = Moving ? (Wi[3] - wz) : Wi[3];
+            const double step = r_i / (cs_i + sqrt(rx * rx + ry * ry + rz * rz));
+            dt_low = fmin(dt_low, P.courant * step);
+        }
+
+        // In-place 4x4 Cholesky solve into b[v][0..2]: 4 reciprocals instead of 41 divisions, exact Cholesky conditioning.
+#if defined(LUNA_BIT_EXACT)
+        const G l00 = Kokkos::sqrt(m00);
+        const G l10 = m01 / l00, l20 = m02 / l00, l30 = m03 / l00;
+        const G l11 = Kokkos::sqrt(m11 - l10 * l10);
+        const G l21 = (m12 - l20 * l10) / l11, l31 = (m13 - l30 * l10) / l11;
+        const G l22 = Kokkos::sqrt(m22 - l20 * l20 - l21 * l21);
+        const G l32 = (m23 - l30 * l20 - l31 * l21) / l22;
+        const G l33 = Kokkos::sqrt(m33 - l30 * l30 - l31 * l31 - l32 * l32);
         #pragma unroll
         for (int v = 0; v < 5; ++v) {
-            const G dp = b[v][0] * rg0 + b[v][1] * rg1 + b[v][2] * rg2;
-            if constexpr (exact) {
-                if (dp > 0 && Wi[v] + dp > hi[v]) {
-                    const G fac = hi[v] > Wi[v] ? (hi[v] - Wi[v]) / dp : G(0);
-                    b[v][0] *= fac; b[v][1] *= fac; b[v][2] *= fac;
-                } else if (dp < 0 && Wi[v] + dp < lo[v]) {
-                    const G fac = lo[v] < Wi[v] ? (lo[v] - Wi[v]) / dp : G(0);
-                    b[v][0] *= fac; b[v][1] *= fac; b[v][2] *= fac;
-                }
+            const G z0 = b[v][0] / l00;
+            const G z1 = (b[v][1] - l10 * z0) / l11;
+            const G z2 = (b[v][2] - l20 * z0 - l21 * z1) / l22;
+            const G z3 = (b[v][3] - l30 * z0 - l31 * z1 - l32 * z2) / l33;
+            const G x3 = z3 / l33;
+            const G x2 = (z2 - l32 * x3) / l22;
+            const G x1 = (z1 - l21 * x2 - l31 * x3) / l11;
+            b[v][0] = x1;
+            b[v][1] = x2;
+            b[v][2] = x3;
+        }
+#else
+        const G il0 = G(1) / Kokkos::sqrt(m00);
+        const G l10 = m01 * il0, l20 = m02 * il0, l30 = m03 * il0;
+        const G il1 = G(1) / Kokkos::sqrt(m11 - l10 * l10);
+        const G l21 = (m12 - l20 * l10) * il1, l31 = (m13 - l30 * l10) * il1;
+        const G il2 = G(1) / Kokkos::sqrt(m22 - l20 * l20 - l21 * l21);
+        const G l32 = (m23 - l30 * l20 - l31 * l21) * il2;
+        const G il3 = G(1) / Kokkos::sqrt(m33 - l30 * l30 - l31 * l31 - l32 * l32);
+        #pragma unroll
+        for (int v = 0; v < 5; ++v) {
+            const G z0 = b[v][0] * il0;
+            const G z1 = (b[v][1] - l10 * z0) * il1;
+            const G z2 = (b[v][2] - l20 * z0 - l21 * z1) * il2;
+            const G z3 = (b[v][3] - l30 * z0 - l31 * z1 - l32 * z2) * il3;
+            const G x3 = z3 * il3;
+            const G x2 = (z2 - l32 * x3) * il2;
+            const G x1 = (z1 - l21 * x2 - l31 * x3) * il1;
+            b[v][0] = x1;
+            b[v][1] = x2;
+            b[v][2] = x3;
+        }
+#endif
+
+        // Loop 2: face-centroid limiter
+        for (int k = first; k < end; ++k) {
+            const int cf = __ldg(&P.face[k]);
+            const int f = tet_mesh::list_face(cf);
+            if (any_tiny && __ldg(&P.mag[f]) < tiny) continue;
+            double ox, oy, oz;
+            if constexpr (UseCent32) {
+                ox = static_cast<double>(__ldg(&P.cent32[static_cast<long>(f) * 3 + 0]));
+                oy = static_cast<double>(__ldg(&P.cent32[static_cast<long>(f) * 3 + 1]));
+                oz = static_cast<double>(__ldg(&P.cent32[static_cast<long>(f) * 3 + 2]));
             } else {
-                if (dp > 0 && dp > hi[v]) {
-                    const G fac = hi[v] > 0 ? hi[v] / dp : G(0);
-                    b[v][0] *= fac; b[v][1] *= fac; b[v][2] *= fac;
-                } else if (dp < 0 && dp < lo[v]) {
-                    const G fac = lo[v] < 0 ? lo[v] / dp : G(0);
-                    b[v][0] *= fac; b[v][1] *= fac; b[v][2] *= fac;
+                const long fi = static_cast<long>(f) * P.fcen_stride;
+                ox = __ldg(&P.fcen[fi + 0]);
+                oy = __ldg(&P.fcen[fi + 1]);
+                oz = __ldg(&P.fcen[fi + 2]);
+            }
+            if (cf < 0) {
+                const int o = __ldg(&P.owner[f]);
+                const long po = static_cast<long>(o) * P.pos_stride;
+                ox += tet_mesh::wrap(__ldg(&P.pos[po + 0]) - xi, P.side[0], P.inv[0]);
+                oy += tet_mesh::wrap(__ldg(&P.pos[po + 1]) - yi, P.side[1], P.inv[1]);
+                oz += tet_mesh::wrap(__ldg(&P.pos[po + 2]) - zi, P.side[2], P.inv[2]);
+            }
+            const G rg0 = static_cast<G>(ox - ci0);
+            const G rg1 = static_cast<G>(oy - ci1);
+            const G rg2 = static_cast<G>(oz - ci2);
+            #pragma unroll
+            for (int v = 0; v < 5; ++v) {
+                const G dp = b[v][0] * rg0 + b[v][1] * rg1 + b[v][2] * rg2;
+                if constexpr (exact) {
+                    if (dp > 0 && Wi[v] + dp > hi[v]) {
+                        const G fac = hi[v] > Wi[v] ? (hi[v] - Wi[v]) / dp : G(0);
+                        b[v][0] *= fac; b[v][1] *= fac; b[v][2] *= fac;
+                    } else if (dp < 0 && Wi[v] + dp < lo[v]) {
+                        const G fac = lo[v] < Wi[v] ? (lo[v] - Wi[v]) / dp : G(0);
+                        b[v][0] *= fac; b[v][1] *= fac; b[v][2] *= fac;
+                    }
+                } else {
+                    if (dp > 0 && dp > hi[v]) {
+                        const G fac = hi[v] > 0 ? hi[v] / dp : G(0);
+                        b[v][0] *= fac; b[v][1] *= fac; b[v][2] *= fac;
+                    } else if (dp < 0 && dp < lo[v]) {
+                        const G fac = lo[v] < 0 ? lo[v] / dp : G(0);
+                        b[v][0] *= fac; b[v][1] *= fac; b[v][2] *= fac;
+                    }
                 }
             }
+        }
+
+        // Store gradient row (exact match to Sweep::store)
+        const long gi = static_cast<long>(i) * GradW;
+        if constexpr (HalfGrad) {
+            float largest[3] = {0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int v = 0; v < 5; ++v)
+                #pragma unroll
+                for (int a = 0; a < 3; ++a) {
+                    const int group = half::group<3>(3 * v + a);
+                    largest[group] = fmaxf(largest[group], fabsf(b[v][a]));
+                }
+            int k_exp[3];
+            float scale[3];
+            #pragma unroll
+            for (int s = 0; s < 3; ++s) {
+                k_exp[s] = half::group_exponent(largest[s]);
+                scale[s] = half::power_of_two(k_exp[s]);
+            }
+            std::uint16_t h[16];
+            #pragma unroll
+            for (int v = 0; v < 5; ++v)
+                #pragma unroll
+                for (int a = 0; a < 3; ++a)
+                    h[3 * v + a] = half::from_float(b[v][a] * scale[half::group<3>(3 * v + a)]);
+            h[15] = 0;
+            auto pack32 = [](std::uint16_t lo, std::uint16_t hi) -> unsigned int {
+                return static_cast<unsigned int>(lo) | (static_cast<unsigned int>(hi) << 16);
+            };
+            uint4* dst = reinterpret_cast<uint4*>(&P.g_out[gi]);
+            dst[0] = make_uint4(pack32(h[0], h[1]), pack32(h[2], h[3]), pack32(h[4], h[5]), pack32(h[6], h[7]));
+            dst[1] = make_uint4(pack32(h[8], h[9]), pack32(h[10], h[11]), pack32(h[12], h[13]), pack32(h[14], h[15]));
+            P.exp_out[i] =
+                static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k_exp[0]))) |
+                static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k_exp[1]))) << 8 |
+                static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k_exp[2]))) << 16;
+        } else {
+            #pragma unroll
+            for (int v = 0; v < 5; ++v)
+                #pragma unroll
+                for (int a = 0; a < 3; ++a)
+                    P.g_out[gi + 3 * v + a] = static_cast<GStore>(b[v][a]);
         }
     }
-
-    // Store gradient row (exact match to Sweep::store)
-    const long gi = static_cast<long>(i) * GradW;
-    if constexpr (HalfGrad) {
-        float largest[3] = {0.0f, 0.0f, 0.0f};
-        #pragma unroll
-        for (int v = 0; v < 5; ++v)
-            #pragma unroll
-            for (int a = 0; a < 3; ++a) {
-                const int group = half::group<3>(3 * v + a);
-                largest[group] = fmaxf(largest[group], fabsf(b[v][a]));
-            }
-        int k_exp[3];
-        float scale[3];
-        #pragma unroll
-        for (int s = 0; s < 3; ++s) {
-            k_exp[s] = half::group_exponent(largest[s]);
-            scale[s] = half::power_of_two(k_exp[s]);
-        }
-        std::uint16_t h[16];
-        #pragma unroll
-        for (int v = 0; v < 5; ++v)
-            #pragma unroll
-            for (int a = 0; a < 3; ++a)
-                h[3 * v + a] = half::from_float(b[v][a] * scale[half::group<3>(3 * v + a)]);
-        h[15] = 0;
-        auto pack32 = [](std::uint16_t lo, std::uint16_t hi) -> unsigned int {
-            return static_cast<unsigned int>(lo) | (static_cast<unsigned int>(hi) << 16);
-        };
-        uint4* dst = reinterpret_cast<uint4*>(&P.g_out[gi]);
-        dst[0] = make_uint4(pack32(h[0], h[1]), pack32(h[2], h[3]), pack32(h[4], h[5]), pack32(h[6], h[7]));
-        dst[1] = make_uint4(pack32(h[8], h[9]), pack32(h[10], h[11]), pack32(h[12], h[13]), pack32(h[14], h[15]));
-        P.exp_out[i] =
-            static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k_exp[0]))) |
-            static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k_exp[1]))) << 8 |
-            static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k_exp[2]))) << 16;
-    } else {
-        #pragma unroll
-        for (int v = 0; v < 5; ++v)
-            #pragma unroll
-            for (int a = 0; a < 3; ++a)
-                P.g_out[gi + 3 * v + a] = static_cast<GStore>(b[v][a]);
+    if (P.dt_key != nullptr) {
+        const double bmin = sweep_block_min_128(dt_low);
+        if (threadIdx.x == 0) atomicMin(P.dt_key, sweep_order_key(bmin));
     }
 }
 #endif
@@ -849,7 +931,8 @@ public:
                 for (int a = 0; a < D; ++a) w(i, a) = wi[a];
             }
             if constexpr (lean3d) {
-                // In-place Cholesky + solve into b[v][0..2] (zero L[4][4] and zero separate grad[5][3] registers!).
+                // In-place 4x4 normal-equation solve into b[v][0..2] (matches sweep_lean_cuda_kernel bit-for-bit).
+#if defined(LUNA_BIT_EXACT)
                 const G l00 = Kokkos::sqrt(M[0][0]);
                 const G l10 = M[0][1] / l00, l20 = M[0][2] / l00, l30 = M[0][3] / l00;
                 const G l11 = Kokkos::sqrt(M[1][1] - l10 * l10);
@@ -869,6 +952,27 @@ public:
                     b[v][1] = x2;
                     b[v][2] = x3;
                 }
+#else
+                const G il0 = G(1) / Kokkos::sqrt(M[0][0]);
+                const G l10 = M[0][1] * il0, l20 = M[0][2] * il0, l30 = M[0][3] * il0;
+                const G il1 = G(1) / Kokkos::sqrt(M[1][1] - l10 * l10);
+                const G l21 = (M[1][2] - l20 * l10) * il1, l31 = (M[1][3] - l30 * l10) * il1;
+                const G il2 = G(1) / Kokkos::sqrt(M[2][2] - l20 * l20 - l21 * l21);
+                const G l32 = (M[2][3] - l30 * l20 - l31 * l21) * il2;
+                const G il3 = G(1) / Kokkos::sqrt(M[3][3] - l30 * l30 - l31 * l31 - l32 * l32);
+                for (int v = 0; v < V; ++v) {
+                    const G z0 = b[v][0] * il0;
+                    const G z1 = (b[v][1] - l10 * z0) * il1;
+                    const G z2 = (b[v][2] - l20 * z0 - l21 * z1) * il2;
+                    const G z3 = (b[v][3] - l30 * z0 - l31 * z1 - l32 * z2) * il3;
+                    const G x3 = z3 * il3;
+                    const G x2 = (z2 - l32 * x3) * il2;
+                    const G x1 = (z1 - l21 * x2 - l31 * x3) * il1;
+                    b[v][0] = x1;
+                    b[v][1] = x2;
+                    b[v][2] = x3;
+                }
+#endif
                 for (int k = first; k < end; ++k) {
                     if constexpr (!Fixed) {
                         if (limiter == Limiter::none) break;
@@ -1294,11 +1398,15 @@ public:
             const Vec d = geo.separation(o, j);
             const double dist = Kokkos::sqrt(dot(d, d));
             const Vec dv = make_vec<D>([&](int a) { return prim(j, 1 + a) - prim(o, 1 + a); });
+#if defined(LUNA_BIT_EXACT)
             const double vsig = prim(o, V) + prim(j, V) - dot(dv, d) / dist;
-            if (vsig > 0) {
-                smallest = Kokkos::fmin(smallest, courant * ((dist + prim(o, V + 1)) / vsig));
-                smallest = Kokkos::fmin(smallest, courant * ((dist + prim(j, V + 1)) / vsig));
-            }
+            if (vsig > 0)
+                smallest = Kokkos::fmin(smallest, courant * ((dist + Kokkos::fmin(prim(o, V + 1), prim(j, V + 1))) / vsig));
+#else
+            const double num_vsig = (prim(o, V) + prim(j, V)) * dist - dot(dv, d);
+            if (num_vsig > 0)
+                smallest = Kokkos::fmin(smallest, courant * ((dist * (dist + Kokkos::fmin(prim(o, V + 1), prim(j, V + 1)))) / num_vsig));
+#endif
         }
     };
 
@@ -1355,6 +1463,17 @@ public:
                         args.w_out = Moving ? w_.data() : nullptr;
                         args.g_out = gradients_.data();
                         args.exp_out = P::half ? exponents_.data() : nullptr;
+                        static const bool no_fuse_dt = std::getenv("LUNA_SWEEP_NO_FUSE_DT") != nullptr;
+                        const bool fuse_dt = !dt_trace_ && !no_fuse_dt;
+                        if (fuse_dt) {
+                            const unsigned long long inf_key = detail::sweep_order_key(Kokkos::Experimental::infinity_v<double>);
+                            Kokkos::deep_copy(exec_, dt_key_, inf_key);
+                            args.dt_key = dt_key_.data();
+                            args.courant = courant;
+                        } else {
+                            args.dt_key = nullptr;
+                            args.courant = courant;
+                        }
                         for (int a = 0; a < 3; ++a) {
                             args.side[a] = geometry_.box.side[a];
                             args.inv[a] = geometry_.box.inverse[a];
@@ -1367,6 +1486,12 @@ public:
                             detail::sweep_lean_cuda_kernel<Moving, P::half, false, G, GStore, gradient_width>
                                 <<<blocks, 128, 0, exec_.cuda_stream()>>>(args);
                         ran_cuda = true;
+                        if (fuse_dt) {
+                            unsigned long long k_out = 0;
+                            Kokkos::deep_copy(exec_, k_out, dt_key_);
+                            exec_.fence();
+                            return detail::sweep_from_order_key(k_out);
+                        }
                     }
                 }
 #endif
@@ -1731,6 +1856,7 @@ public:
         // wL, wR: the point velocities of owner and neighbour (FaceFlux: the rows of w; MovingFlux: from the grid steps).
         KOKKOS_INLINE_FUNCTION Vec face_velocity(int f, int o, int j, Vec wL, Vec wR) const {
             const Vec d = geo.separation(o, j);
+#if defined(LUNA_BIT_EXACT)
             double dist, inv_dist;
             if constexpr (LUNA_FLUX_LEVER == 2) {  // |d| and 1 / |d| from one estimate and a Newton step
                 const double d2 = dot(d, d);
@@ -1746,6 +1872,15 @@ public:
             const double limit = 0.9 * dist, c2 = dot(c, c);
             if (c2 > limit * limit) facv *= limit / Kokkos::sqrt(c2);
             return (wL + wR) * 0.5 + d * (facv * inv_dist);
+#else
+            // Squared-distance form: skips sqrt(d2) on >99.9% of faces (only sqrt when |c| > 0.9|d|).
+            const double d2 = dot(d, d);
+            const Vec c = geo.face_centroid_of(f) - d * 0.5;
+            double fac = dot(c, wL - wR) / d2;
+            const double c2 = dot(c, c);
+            if (c2 > 0.81 * d2) fac *= 0.9 * Kokkos::sqrt(d2 / c2);
+            return (wL + wR) * 0.5 + d * fac;
+#endif
         }
         // The Riemann solve along the unit normal n; float: in the face's frame, the flux back in the lab frame in double.
         // n: unit normal, wf: face velocity. Used by: operator().
@@ -4069,6 +4204,7 @@ private:
     // Fallbacks of the two flux passes of the last step (one pass: the first), read back by fallbacks() once a step.
     Kokkos::View<long long[2], Memory> fallback_counts_{"hydro_fallbacks"};
     Kokkos::View<long long[2], Kokkos::HostSpace> fallback_host_{"hydro_fallbacks_host"};
+    Kokkos::View<unsigned long long, Memory> dt_key_{"hydro_dt_key"};
     Kokkos::View<int[2], Memory> unmatched_counts_{"hydro_unmatched_counts"};
     Kokkos::View<int[2], Kokkos::HostSpace> unmatched_host_{"hydro_unmatched_host"};
     mutable bool fallbacks_read_ = false;

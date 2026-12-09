@@ -734,6 +734,7 @@ struct HLLC {
         const bool star = ok && SL < 0 && (SM >= 0 || SR > 0);
         // The upwind state copied entry by entry: a reference to one of the two arrays put both in local memory.
         const StateT<D, T> W = make_state<D, T>([&](int v) { return left ? L[v] : R[v]; });
+#if defined(LUNA_BIT_EXACT)
         const detail::Side<D, T> s = detail::side_with(W, n, w, gas, left ? vnL : vnR);
         if (!star) return detail::to_lab(s.F, w);
         // The star state: rho*, rho* (v_t + S_M n), rho* E*.
@@ -746,6 +747,36 @@ struct HLLC {
         StateT<D, T> F;
         for (int v = 0; v < D + 2; ++v) F[v] = s.F[v] + S * (U_star[v] - s.U[v]);
         return detail::to_lab(F, w);
+#else
+        // 4-division single-side HLLC with fused to_lab (drops 1/denom, U[5], U_star[5]; matches axis_core to ~2e-15).
+        const T vn = left ? vnL : vnR;
+        const Vec<D, T> v_rel = velocity(W) - w;
+        const T E = W[P] / T(gas.gamma - 1) + T(0.5) * W[0] * dot(v_rel, v_rel);
+        const T F_E_side = (E + W[P]) * vn;
+        T fr, p_eff, F_E_face;
+        Vec<D, T> v_face;
+        if (!star) {
+            fr = W[0] * vn;
+            p_eff = W[P];
+            v_face = v_rel;
+            F_E_face = F_E_side;
+        } else {
+            const T S = left ? SL : SR, denom = left ? denomL : denomR;
+            const T inv_dS = T(1) / nonzero(S - SM);
+            p_eff = W[P] + denom * (SM - vn);
+            const T rho_star = denom * inv_dS;
+            const T E_star = ((S - vn) * E - W[P] * vn + p_eff * SM) * inv_dS;
+            fr = SM * rho_star;
+            v_face = v_rel + n * (SM - vn);
+            F_E_face = SM * (E_star + p_eff);
+        }
+        const Vec<D, T> Fm_face = v_face * fr + n * p_eff;
+        StateT<D, T> F;
+        F[0] = fr;
+        for (int a = 0; a < D; ++a) F[1 + a] = Fm_face[a] + w[a] * fr;
+        F[P] = F_E_face + dot(Fm_face, w) + T(0.5) * dot(w, w) * fr;
+        return F;
+#endif
     }
 
     // flux()'s wave speeds in double, as flux() computes them, and its branch pattern: bit 0 S_L from L, bit 1 S_R from L, bit 2 left,
