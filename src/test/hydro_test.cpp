@@ -696,8 +696,7 @@ void regularisation_bitwise_tests(Check& check) {
                     const int f = geo.face_at(k);
                     const int j = geo.other_at(k, f, i);
                     const hydro::Vec<3> d_vec = geo.separation(i, j);
-                    const hydro::Vec<3> a_vec = geo.area_of(f);
-                    const double mag = Kokkos::sqrt(hydro::dot(a_vec, a_vec));
+                    const double mag = geo.area_magnitude_of(f);
                     const double ang = FV3::face_angle(mag) / (0.5 * Kokkos::sqrt(hydro::dot(d_vec, d_vec)));
                     if (ang > max_angle) max_angle = ang;
                 }

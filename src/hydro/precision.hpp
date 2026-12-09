@@ -120,6 +120,72 @@ KOKKOS_INLINE_FUNCTION int group_exponent(float m) {
     return Kokkos::clamp(14 - e, -114, 126);
 }
 
+// Tilus 32-B fused 3D gradient packing: 15 signed 15-bit block-fixed-point components ([-16383, 16383], 14-bit
+// magnitude precision = 8-16x finer than FP16) + 3 signed 8-bit group exponents in 8 x uint32 (32 B, zero exponents_
+// array and zero cross-word straddling). Used by: Sweep::store, sweep_lean_cuda_kernel, FaceFlux::gradient.
+KOKKOS_INLINE_FUNCTION int group_exponent_15(float m) {
+    if (!(m > 0)) return 0;
+    const int e = static_cast<int>((Kokkos::bit_cast<std::uint32_t>(m) >> 23) & 0xff) - 127;
+    return Kokkos::clamp(13 - e, -114, 126);
+}
+KOKKOS_INLINE_FUNCTION std::uint32_t quant_s15(float x) {
+    const int q = static_cast<int>(Kokkos::round(x));
+    const int c = q < -16383 ? -16383 : (q > 16383 ? 16383 : q);
+    return static_cast<std::uint32_t>(c) & 0x7fffu;
+}
+KOKKOS_INLINE_FUNCTION float dequant_s15(std::uint32_t x) {
+    return static_cast<float>(static_cast<std::int32_t>(x << 17) >> 17);
+}
+KOKKOS_INLINE_FUNCTION void pack_tilus_3d(const float (&vals)[15], std::uint32_t (&w)[8]) {
+    float largest[3] = {0.0f, 0.0f, 0.0f};
+    for (int c = 0; c < 3; ++c) largest[0] = Kokkos::fmax(largest[0], Kokkos::fabs(vals[c]));
+    for (int c = 3; c < 12; ++c) largest[1] = Kokkos::fmax(largest[1], Kokkos::fabs(vals[c]));
+    for (int c = 12; c < 15; ++c) largest[2] = Kokkos::fmax(largest[2], Kokkos::fabs(vals[c]));
+    int k[3];
+    float scale[3];
+    for (int s = 0; s < 3; ++s) {
+        k[s] = group_exponent_15(largest[s]);
+        scale[s] = power_of_two(k[s]);
+    }
+    std::uint32_t u[15];
+    for (int c = 0; c < 3; ++c) u[c] = quant_s15(vals[c] * scale[0]);
+    for (int c = 3; c < 12; ++c) u[c] = quant_s15(vals[c] * scale[1]);
+    for (int c = 12; c < 15; ++c) u[c] = quant_s15(vals[c] * scale[2]);
+    const std::uint32_t e0 = static_cast<std::uint8_t>(static_cast<std::int8_t>(k[0]));
+    const std::uint32_t e1 = static_cast<std::uint8_t>(static_cast<std::int8_t>(k[1]));
+    const std::uint32_t e2 = static_cast<std::uint8_t>(static_cast<std::int8_t>(k[2]));
+    w[0] = u[0] | (u[1] << 15) | ((e2 & 3u) << 30);
+    w[1] = u[2] | (u[3] << 15) | (((e2 >> 2) & 3u) << 30);
+    w[2] = u[4] | (u[5] << 15) | (((e2 >> 4) & 3u) << 30);
+    w[3] = u[6] | (u[7] << 15) | (((e2 >> 6) & 3u) << 30);
+    w[4] = u[8] | (u[9] << 15);
+    w[5] = u[10] | (u[11] << 15);
+    w[6] = u[12] | (u[13] << 15);
+    w[7] = u[14] | (e0 << 16) | (e1 << 24);
+}
+KOKKOS_INLINE_FUNCTION void unpack_tilus_3d(const std::uint32_t (&w)[8], float (&out)[15]) {
+    const int k0 = static_cast<int>(static_cast<std::int8_t>(w[7] >> 16));
+    const int k1 = static_cast<int>(static_cast<std::int8_t>(w[7] >> 24));
+    const std::uint32_t e2u = (w[0] >> 30) | ((w[1] >> 28) & 0x0cu) | ((w[2] >> 26) & 0x30u) | ((w[3] >> 24) & 0xc0u);
+    const int k2 = static_cast<int>(static_cast<std::int8_t>(e2u));
+    const float s0 = power_of_two(-k0), s1 = power_of_two(-k1), s2 = power_of_two(-k2);
+    out[0] = dequant_s15(w[0]) * s0;
+    out[1] = dequant_s15(w[0] >> 15) * s0;
+    out[2] = dequant_s15(w[1]) * s0;
+    out[3] = dequant_s15(w[1] >> 15) * s1;
+    out[4] = dequant_s15(w[2]) * s1;
+    out[5] = dequant_s15(w[2] >> 15) * s1;
+    out[6] = dequant_s15(w[3]) * s1;
+    out[7] = dequant_s15(w[3] >> 15) * s1;
+    out[8] = dequant_s15(w[4]) * s1;
+    out[9] = dequant_s15(w[4] >> 15) * s1;
+    out[10] = dequant_s15(w[5]) * s1;
+    out[11] = dequant_s15(w[5] >> 15) * s1;
+    out[12] = dequant_s15(w[6]) * s2;
+    out[13] = dequant_s15(w[6] >> 15) * s2;
+    out[14] = dequant_s15(w[7]) * s2;
+}
+
 // The group (0 rho, 1 velocity, 2 pressure) of gradient component c = D v + a, v the variable, a the axis.
 // Used by: FiniteVolume::Sweep and FaceFlux, to pick the scale of component c.
 template <int D>

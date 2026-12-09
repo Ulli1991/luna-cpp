@@ -4,7 +4,18 @@
 
 #include "build_info.hpp"
 #include "finite_volume.hpp"
+#ifndef LUNA_ALL_PRECISIONS
+#define LUNA_ALL_PRECISIONS 1
+#endif
+#ifndef LUNA_ENABLE_HLL
+#define LUNA_ENABLE_HLL 1
+#endif
+#ifndef LUNA_ENABLE_GRID
+#define LUNA_ENABLE_GRID 1
+#endif
+#if LUNA_ENABLE_GRID
 #include "grid_finite_volume.hpp"
+#endif
 #include "npy.hpp"
 #include "snapshot.hpp"
 #include "support.hpp"
@@ -491,6 +502,7 @@ void run(const Options& o, Points points) {
               << std::dec << "\n";
 }
 
+#if LUNA_ENABLE_GRID
 // Writes the grid's state (5, n, n, n) as a float64 .npy file. Used by: run_grid (--out=file.npy).
 void write_state_npy(const std::string& path, const std::vector<double>& U, int n) {
     char header[128];
@@ -651,6 +663,7 @@ void run_grid(const Options& o, int argc, char** argv) {
         std::cout << "grid: wrote " << o.out << "\n";
     }
 }
+#endif
 
 // The precision policies of --precision, as <name>: geometry / gradient weights / gradients / face fluxes / Riemann.
 // default: the hydro's default; double: double throughout, what older logs call `default`. R: the Riemann solver from --riemann.
@@ -663,15 +676,17 @@ void run_precision(const Options& o, const Points& points) {
     if (p == "default") return run<hydro::DefaultPrecision<3>, R>(o, points);
     if (p == "double") return run<Precision<>, R>(o, points);
     if constexpr (std::is_same_v<R, hydro::HLLC>) {
-        if (p == "grad32") return run<hydro::Grad32, R>(o, points);
         if (p == "grad16") return run<Precision<double, Half>, R>(o, points);
+#if LUNA_ALL_PRECISIONS
+        if (p == "grad32") return run<hydro::Grad32, R>(o, points);
         if (p == "grad16f") return run<Precision<double, Half, float>, R>(o, points);
         if (p == "riemann32") return run<Precision<double, float, double, float>, R>(o, points);
         if (p == "single") return run<Precision<double, float, float, float>, R>(o, points);
         if (p == "mixed") return run<Precision<float, float, float>, R>(o, points);
         if (p == "low") return run<Precision<float, Half, float, float>, R>(o, points);
+#endif
     }
-    throw std::invalid_argument("hydro_sedov: unknown --precision " + p + " (HLL: default or double only)");
+    throw std::invalid_argument("hydro_sedov: unknown or disabled --precision " + p);
 }
 
 }  // namespace
@@ -734,16 +749,30 @@ int main(int argc, char** argv) {
     std::sscanf(shape_arg.c_str(), "%lf,%lf,%lf", &f[0], &f[1], &f[2]);
     o.box = Box(sedov.box * f[0], sedov.box * f[1], sedov.box * f[2]);
     if (flag(argc, argv, "--grid", "") == "1") {  // the fixed grid: no mesh, no points (`kind` is ignored)
-        if (o.riemann == "hll")
+#if LUNA_ENABLE_GRID
+        if (o.riemann == "hll") {
+#if LUNA_ENABLE_HLL
             run_grid<hydro::HLL>(o, argc, argv);
-        else
+#else
+            throw std::invalid_argument("hydro_sedov: --riemann=hll disabled at build time (LUNA_ENABLE_HLL=OFF)");
+#endif
+        } else {
             run_grid<hydro::HLLC>(o, argc, argv);
+        }
         return 0;
+#else
+        throw std::invalid_argument("hydro_sedov: --grid disabled at build time (LUNA_ENABLE_GRID=OFF)");
+#endif
     }
     const Points points = scaled(make_points_off_grid(o.kind, o.side * o.side * o.side, shape(o.box)), o.box);
-    if (o.riemann == "hll")
+    if (o.riemann == "hll") {
+#if LUNA_ENABLE_HLL
         run_precision<hydro::HLL>(o, points);
-    else
+#else
+        throw std::invalid_argument("hydro_sedov: --riemann=hll disabled at build time (LUNA_ENABLE_HLL=OFF)");
+#endif
+    } else {
         run_precision<hydro::HLLC>(o, points);
+    }
     return 0;
 }

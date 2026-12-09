@@ -108,7 +108,7 @@ struct SweepCudaArgs {
 // Direct raw-pointer 3D order-1 Sweep CUDA kernel: fused 1-div FaceStep+CellStep dt reduction (deletes hydro::time_step),
 // streamed Wj loads, root-free LDL^T, __launch_bounds__(128, 4) -> 0 stack, full L1.
 template <bool Moving, bool HalfGrad, bool UseCent32, class G, class GStore, int GradW>
-__global__ void __launch_bounds__(128, 4) sweep_lean_cuda_kernel(SweepCudaArgs<GStore> P) {
+__global__ void __launch_bounds__(128, std::is_same_v<G, double> ? 2 : 4) sweep_lean_cuda_kernel(SweepCudaArgs<GStore> P) {
     const int i = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
     double dt_low = Kokkos::Experimental::infinity_v<double>;
     if (i < P.n) {
@@ -349,6 +349,7 @@ __global__ void __launch_bounds__(128, 4) sweep_lean_cuda_kernel(SweepCudaArgs<G
         // Store gradient row (exact match to Sweep::store)
         const long gi = static_cast<long>(i) * GradW;
         if constexpr (HalfGrad) {
+#if defined(LUNA_BIT_EXACT)
             float largest[3] = {0.0f, 0.0f, 0.0f};
             #pragma unroll
             for (int v = 0; v < 5; ++v)
@@ -381,6 +382,18 @@ __global__ void __launch_bounds__(128, 4) sweep_lean_cuda_kernel(SweepCudaArgs<G
                 static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k_exp[0]))) |
                 static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k_exp[1]))) << 8 |
                 static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k_exp[2]))) << 16;
+#else
+            float vals[15];
+            #pragma unroll
+            for (int v = 0; v < 5; ++v)
+                #pragma unroll
+                for (int a = 0; a < 3; ++a) vals[3 * v + a] = static_cast<float>(b[v][a]);
+            std::uint32_t w[8];
+            half::pack_tilus_3d(vals, w);
+            uint4* dst = reinterpret_cast<uint4*>(&P.g_out[gi]);
+            dst[0] = make_uint4(w[0], w[1], w[2], w[3]);
+            dst[1] = make_uint4(w[4], w[5], w[6], w[7]);
+#endif
         } else {
             #pragma unroll
             for (int v = 0; v < 5; ++v)
@@ -483,6 +496,10 @@ public:
         layout.owner_faces = layout.owner_faces || motion == Motion::static_mesh;
         // Moving: face centroids as float relative to the owner (12 B a face, not 24; the mesh writes and the hydro reads less).
         layout.float_centroids = layout.float_centroids || (motion == Motion::moving && !Mesh::float_rows);
+#if !defined(LUNA_BIT_EXACT)
+        // Scalar |A_f| (8 B/face vs 24 B) + free Voronoi normal d_oj/|d_oj|; eliminates magnitudes_ buffer (-195 B/cell).
+        layout.scalar_areas = layout.scalar_areas || (D == 3 && !Mesh::float_rows);
+#endif
         return layout;
     }
 
@@ -532,12 +549,26 @@ public:
     // Host copy of the limited density gradients of the last time_step(), one row per cell; for output.
     Kokkos::View<double**, Kokkos::HostSpace> density_gradients() const {
         Kokkos::View<double**, Kokkos::HostSpace> rows("density_gradients", n_, D);
-        if constexpr (P::half) {  // FP16 rows: decoded as FaceFlux::gradient does (the density group's exponent)
+        if constexpr (P::half) {  // FP16/Tilus rows: decoded as FaceFlux::gradient does (the density group's exponent)
             const auto g = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, gradients_);
-            const auto k = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, exponents_);
-            for (std::ptrdiff_t i = 0; i < std::ptrdiff_t(n_); ++i) {
-                const float scale = half::power_of_two(-static_cast<int>(static_cast<std::int8_t>(k(i))));
-                for (int a = 0; a < D; ++a) rows(i, a) = static_cast<double>(half::to_float(g(i, a)) * scale);
+#if !defined(LUNA_BIT_EXACT)
+            if constexpr (D == 3) {
+                for (std::ptrdiff_t i = 0; i < std::ptrdiff_t(n_); ++i) {
+                    const std::uint32_t* src = reinterpret_cast<const std::uint32_t*>(&g(i, 0));
+                    std::uint32_t w[8];
+                    for (int u = 0; u < 8; ++u) w[u] = src[u];
+                    float out[15];
+                    half::unpack_tilus_3d(w, out);
+                    for (int a = 0; a < 3; ++a) rows(i, a) = static_cast<double>(out[a]);
+                }
+            } else
+#endif
+            {
+                const auto k = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, exponents_);
+                for (std::ptrdiff_t i = 0; i < std::ptrdiff_t(n_); ++i) {
+                    const float scale = half::power_of_two(-static_cast<int>(static_cast<std::int8_t>(k(i))));
+                    for (int a = 0; a < D; ++a) rows(i, a) = static_cast<double>(half::to_float(g(i, a)) * scale);
+                }
             }
         } else {
             const auto g = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, gradients_);
@@ -648,6 +679,8 @@ public:
         bool bit = false;  // list entries carry the owner bit (voronoi::Layout::owner_bit)
         // Face centroids as float relative to the owner (voronoi::Layout::float_centroids, 3D); face_centroid is then empty.
         Kokkos::View<const float* [3], Kokkos::LayoutRight, Memory> centroid32{};
+        // Scalar |A_f| (voronoi::Layout::scalar_areas, 3D); area is then empty and normal is d_oj/|d_oj|.
+        Kokkos::View<const double*, Memory> area_mag{};
 
         template <class Rows>
         KOKKOS_INLINE_FUNCTION Vec row(const Rows& v, int i) const {
@@ -675,11 +708,25 @@ public:
             else
                 return neighbour(f);
         }
+        KOKKOS_INLINE_FUNCTION double area_magnitude_of(int f) const {
+            if constexpr (!float_rows) {
+                if (area_mag.extent(0) != 0) return area_mag(f);
+            }
+            const Vec a = area_of(f);
+            return Kokkos::sqrt(dot(a, a));
+        }
         KOKKOS_INLINE_FUNCTION Vec area_of(int f) const {
-            if constexpr (float_rows)
+            if constexpr (float_rows) {
                 return make_vec<D>([&](int a) { return static_cast<double>(rows(f, a)); });
-            else
+            } else if (area_mag.extent(0) != 0) {
+                const double mag = area_mag(f);
+                if (mag == 0.0) return Vec{};
+                const Vec d = separation(owner_of(f), neighbour_of(f));
+                const double d2 = dot(d, d);
+                return d2 > 0.0 ? d * (mag / Kokkos::sqrt(d2)) : Vec{};
+            } else {
                 return row(area, f);
+            }
         }
         KOKKOS_INLINE_FUNCTION Vec face_centroid_of(int f) const {
             if constexpr (float_rows)
@@ -743,16 +790,28 @@ public:
         if constexpr (D == 3) {
             geometry_.bit = mesh.layout().owner_bit;
             geometry_.centroid32 = mesh.face_centroid32();
+            geometry_.area_mag = mesh.area_magnitude();
+            if (geometry_.area_mag.extent(0) != 0) {
+                magnitudes_ = {};
+                magnitudes_valid_ = true;
+            }
         } else if constexpr (D == 2) {
             if constexpr (detail::has_2d_owner_bit<Mesh>::value) geometry_.bit = mesh.owner_bit();
         }
     }
+    bool has_scalar_area() const { return geometry_.area_mag.extent(0) != 0; }
 
     // Sizes of the per-cell rows, each part on a 32-byte boundary. Used by: borrow_scratch(), the constructor.
     static constexpr std::size_t sectors(std::size_t bytes) { return (bytes + 31) / 32 * 32; }
     std::size_t prim_bytes() const { return sectors(sizeof(double) * (V + 2) * static_cast<std::size_t>(n_)); }
     std::size_t gradient_bytes() const { return order_ == 1 ? sizeof(GStore) * gradient_width * static_cast<std::size_t>(n_) : 0; }
-    std::size_t exponent_bytes() const { return order_ == 1 && P::half ? sectors(sizeof(std::uint32_t) * static_cast<std::size_t>(n_)) : 0; }
+    static constexpr bool tilus_3d_grad =
+#if defined(LUNA_BIT_EXACT)
+        false;
+#else
+        (D == 3 && P::half);
+#endif
+    std::size_t exponent_bytes() const { return order_ == 1 && P::half && !tilus_3d_grad ? sectors(sizeof(std::uint32_t) * static_cast<std::size_t>(n_)) : 0; }
     std::size_t cell_row_bytes() const { return prim_bytes() + gradient_bytes() + exponent_bytes(); }
 
     // Scratch bytes: the mesh's spare ring pool, or after release_mesh() an array of the hydro's own, grown to fit.
@@ -769,7 +828,8 @@ public:
     void borrow_scratch() {
         // |area| per face first, then the flux rows: keeps |area| at [0, mag_bytes) so one-pass chunked writes fuse |area|.
         const bool per_face = update_ == Update::per_face;
-        const std::size_t mag_bytes = per_face && cache_magnitudes_ ? sectors(sizeof(double) * static_cast<std::size_t>(faces_)) : 0;
+        const bool need_mag = per_face && cache_magnitudes_ && !has_scalar_area();
+        const std::size_t mag_bytes = need_mag ? sectors(sizeof(double) * static_cast<std::size_t>(faces_)) : 0;
         const std::size_t row_bytes = per_face ? sectors(sizeof(FluxStore) * V * static_cast<std::size_t>(faces_)) : 0;
         const std::size_t flux_bytes = mag_bytes + row_bytes;
         const bool held = both_meshes_;
@@ -777,8 +837,9 @@ public:
         char* scratch_start = held ? mesh_->scratch(flux_bytes).data() : base + cell_row_bytes();
         double* magnitudes = reinterpret_cast<double*>(scratch_start);
         char* fluxes = scratch_start + mag_bytes;
-        if (magnitudes != magnitudes_.data() || faces_ != static_cast<int>(magnitudes_.extent(0))) magnitudes_valid_ = false;
-        if (per_face && cache_magnitudes_) magnitudes_ = Magnitudes(magnitudes, faces_);
+        if (!has_scalar_area() && (magnitudes != magnitudes_.data() || faces_ != static_cast<int>(magnitudes_.extent(0))))
+            magnitudes_valid_ = false;
+        if (need_mag) magnitudes_ = Magnitudes(magnitudes, faces_);
         prims_ = Prims(reinterpret_cast<double*>(base), n_);
         base += prim_bytes();
         if (order_ == 1) gradients_ = Gradients(reinterpret_cast<GStore*>(base), n_);
@@ -838,8 +899,7 @@ public:
         KOKKOS_INLINE_FUNCTION double magnitude_of(int f) const {
             if constexpr (Fixed) return magnitudes(f);
             if (magnitudes.data()) return magnitudes(f);
-            const Vec a = geo.area_of(f);
-            return Kokkos::sqrt(dot(a, a));
+            return geo.area_magnitude_of(f);
         }
         // The other cell of list entry k (face f) of cell i.
         KOKKOS_INLINE_FUNCTION int other_at(int k, int f, int i) const {
@@ -1089,26 +1149,36 @@ public:
             }
         }
 
-        // The row of cell i; FP16: each group (rho, v, P) is scaled by 2^k to put its largest component in [2^14, 2^15).
+        // The row of cell i; FP16/Tilus: each group (rho, v, P) is scaled by 2^k.
         KOKKOS_INLINE_FUNCTION void store(int i, const Gradient<D, G>& grad) const {
             if constexpr (P::half) {
-                float largest[3] = {0, 0, 0};
-                for (int v = 0; v < V; ++v)
-                    for (int a = 0; a < D; ++a) {
-                        const int group = half::group<D>(D * v + a);
-                        largest[group] = Kokkos::fmax(largest[group], Kokkos::fabs(grad[v][a]));
+                if constexpr (tilus_3d_grad) {
+                    float vals[15];
+                    for (int v = 0; v < 5; ++v)
+                        for (int a = 0; a < 3; ++a) vals[3 * v + a] = static_cast<float>(grad[v][a]);
+                    std::uint32_t w[8];
+                    half::pack_tilus_3d(vals, w);
+                    std::uint32_t* dst = reinterpret_cast<std::uint32_t*>(&g(i, 0));
+                    for (int u = 0; u < 8; ++u) dst[u] = w[u];
+                } else {
+                    float largest[3] = {0, 0, 0};
+                    for (int v = 0; v < V; ++v)
+                        for (int a = 0; a < D; ++a) {
+                            const int group = half::group<D>(D * v + a);
+                            largest[group] = Kokkos::fmax(largest[group], Kokkos::fabs(grad[v][a]));
+                        }
+                    int k[3];
+                    float scale[3];
+                    for (int s = 0; s < 3; ++s) {
+                        k[s] = half::group_exponent(largest[s]);
+                        scale[s] = half::power_of_two(k[s]);
                     }
-                int k[3];
-                float scale[3];
-                for (int s = 0; s < 3; ++s) {
-                    k[s] = half::group_exponent(largest[s]);
-                    scale[s] = half::power_of_two(k[s]);
+                    for (int v = 0; v < V; ++v)
+                        for (int a = 0; a < D; ++a) g(i, D * v + a) = half::from_float(grad[v][a] * scale[half::group<D>(D * v + a)]);
+                    exponents(i) = static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k[0]))) |
+                                   static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k[1]))) << 8 |
+                                   static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k[2]))) << 16;
                 }
-                for (int v = 0; v < V; ++v)
-                    for (int a = 0; a < D; ++a) g(i, D * v + a) = half::from_float(grad[v][a] * scale[half::group<D>(D * v + a)]);
-                exponents(i) = static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k[0]))) |
-                               static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k[1]))) << 8 |
-                               static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k[2]))) << 16;
             } else {
                 for (int v = 0; v < V; ++v)
                     for (int a = 0; a < D; ++a) g(i, D * v + a) = grad[v][a];
@@ -1436,9 +1506,13 @@ public:
         const Kokkos::RangePolicy<ExecSpace> cells(exec_, 0, n_);
         // The sweep with the run's options as constants when it has the common ones (order 1, |area| kept, owner bit,
         // face-centroid limiter); LUNA_SWEEP_GENERAL forces the general functor (measurement).
+        const Kokkos::View<const double*, Memory> active_mags =
+            has_scalar_area() ? geometry_.area_mag
+                              : (magnitudes_valid_ ? Kokkos::View<const double*, Memory>(magnitudes_) : Kokkos::View<const double*, Memory>());
+        const bool have_mags = has_scalar_area() || magnitudes_valid_;
         bool fixed = false;
         if constexpr (Order == 1) {
-            fixed = !sweep_general_ && magnitudes_valid_ && geometry_.bit && limiter_ == Limiter::face_centroid;
+            fixed = !sweep_general_ && have_mags && geometry_.bit && limiter_ == Limiter::face_centroid;
             if (fixed) {
                 bool ran_cuda = false;
 #if defined(KOKKOS_ENABLE_CUDA)
@@ -1457,12 +1531,12 @@ public:
                         args.face = geometry_.face.data();
                         args.owner = geometry_.owner.data();
                         args.neigh = geometry_.neighbour.data();
-                        args.mag = magnitudes_.data();
+                        args.mag = active_mags.data();
                         args.cent32 = geometry_.centroid32.extent(0) ? geometry_.centroid32.data() : nullptr;
                         args.fcen = geometry_.face_centroid.extent(0) ? geometry_.face_centroid.data() : nullptr;
                         args.w_out = Moving ? w_.data() : nullptr;
                         args.g_out = gradients_.data();
-                        args.exp_out = P::half ? exponents_.data() : nullptr;
+                        args.exp_out = (P::half && !tilus_3d_grad) ? exponents_.data() : nullptr;
                         static const bool no_fuse_dt = std::getenv("LUNA_SWEEP_NO_FUSE_DT") != nullptr;
                         const bool fuse_dt = !dt_trace_ && !no_fuse_dt;
                         if (fuse_dt) {
@@ -1496,7 +1570,7 @@ public:
                 }
 #endif
                 if (!ran_cuda) {
-                    const Sweep<Moving, true, NoSweepHook, true> fixed_sweep{prims_, w_, gradients_, exponents_, geometry_, gas_, limiter_, magnitudes_};
+                    const Sweep<Moving, true, NoSweepHook, true> fixed_sweep{prims_, w_, gradients_, exponents_, geometry_, gas_, limiter_, active_mags};
                     Kokkos::parallel_for("hydro::sweep", cells, fixed_sweep);
                 }
             }
@@ -1504,8 +1578,7 @@ public:
         if constexpr (Moving || Order == 1)
             if (!fixed)
                 Kokkos::parallel_for("hydro::sweep", cells,
-                                     Sweep<Moving, Order == 1>{prims_, w_, gradients_, exponents_, geometry_, gas_, limiter_,
-                                                               magnitudes_valid_ ? magnitudes_ : Magnitudes()});
+                                     Sweep<Moving, Order == 1>{prims_, w_, gradients_, exponents_, geometry_, gas_, limiter_, active_mags});
         double smallest = 0;
         if constexpr (D == 2) {
             if (rule_ == StepRule::luna) {
@@ -1741,10 +1814,28 @@ public:
         Gas gas;
         double dt;
 
-        // Cell i's gradient row, decoded from FP16 if needed. Used by: side(), MovingFlux::pass_side().
+        // Cell i's gradient row, decoded from Tilus 32-B fused int15 or FP16 if needed. Used by: side(), MovingFlux::pass_side().
         KOKKOS_INLINE_FUNCTION Gradient<D, G> gradient(int i) const {
             Gradient<D, G> grad;
             if constexpr (P::half) {
+                if constexpr (tilus_3d_grad) {
+                    std::uint32_t w[8];
+#if defined(__CUDA_ARCH__)
+                    const uint4* src = reinterpret_cast<const uint4*>(&g(i, 0));
+                    const uint4 lo = __ldg(src);
+                    const uint4 hi = __ldg(src + 1);
+                    w[0] = lo.x; w[1] = lo.y; w[2] = lo.z; w[3] = lo.w;
+                    w[4] = hi.x; w[5] = hi.y; w[6] = hi.z; w[7] = hi.w;
+#else
+                    const std::uint32_t* src = reinterpret_cast<const std::uint32_t*>(&g(i, 0));
+                    for (int u = 0; u < 8; ++u) w[u] = src[u];
+#endif
+                    float out[15];
+                    half::unpack_tilus_3d(w, out);
+                    for (int v = 0; v < 5; ++v)
+                        grad[v] = make_vec<3, G>([&](int a) { return static_cast<G>(out[3 * v + a]); });
+                    return grad;
+                }
                 const std::uint32_t k = gpu::ld_ro(&exponents(i));
                 float scale[3];
                 for (int s = 0; s < 3; ++s) scale[s] = half::power_of_two(-static_cast<int>(static_cast<std::int8_t>(k >> (8 * s))));
@@ -1898,10 +1989,43 @@ public:
                 return detail::to_lab(make_state<D>([&](int v) { return static_cast<double>(F[v]); }), wf);
             }
         }
+        // AREPO-ng's face velocity from preloaded (fc, d, d2) so callers avoid duplicate pos/centroid gathers.
+        KOKKOS_INLINE_FUNCTION static Vec face_velocity_from(const Vec& fc, const Vec& d, double d2, Vec wL, Vec wR) {
+            const Vec c = fc - d * 0.5;
+            double fac = dot(c, wL - wR) / d2;
+            const double c2 = dot(c, c);
+            if (c2 > 0.81 * d2) fac *= 0.9 * Kokkos::sqrt(d2 / c2);
+            return (wL + wR) * 0.5 + d * fac;
+        }
         // fallbacks_o, fallbacks_j: the sides of owner and neighbour that took the cell's state; sets area_mag = |A|.
         // Used by: apply().
         KOKKOS_INLINE_FUNCTION State operator()(int f, int& fallbacks_o, int& fallbacks_j, double& area_mag) const {
             const int o = geo.owner_of(f), j = geo.neighbour_of(f);
+            if constexpr (!Mesh::float_rows) {
+                if (geo.area_mag.extent(0) != 0) {
+                    const double magnitude = geo.area_mag(f);
+                    area_mag = magnitude;
+                    if (magnitude == 0) return State{};
+                    const Vec d = geo.separation(o, j);
+                    const double d2 = dot(d, d);
+                    const Vec n = d * (1.0 / Kokkos::sqrt(d2));
+                    const Vec fc = geo.face_centroid_of(f);
+                    Vec wf{};
+                    if constexpr (Moving) wf = face_velocity_from(fc, d, d2, geo.row(w, o), geo.row(w, j));
+                    State L, R;
+                    if constexpr (Order == 0) {
+                        L = side(o, Vec{}, fallbacks_o);
+                        R = side(j, Vec{}, fallbacks_j);
+                    } else {
+                        const Vec shift = wf * (0.5 * dt);
+                        L = side(o, fc - geo.row(geo.centroid, o) + shift, fallbacks_o);
+                        R = side(j, fc - d - geo.row(geo.centroid, j) + shift, fallbacks_j);
+                    }
+                    State F = solve(L, R, n, wf, gas);
+                    for (int v = 0; v < V; ++v) F[v] *= magnitude;
+                    return F;
+                }
+            }
             const Vec a = geo.area_of(f);
             const double magnitude = Kokkos::sqrt(dot(a, a));
             area_mag = magnitude;
@@ -1959,6 +2083,27 @@ public:
         }
         KOKKOS_INLINE_FUNCTION State operator()(int f, int& fallbacks_o, int& fallbacks_j, double& area_mag) const {
             const int o = this->geo.owner_of(f), j = this->geo.neighbour_of(f);
+            if constexpr (!Mesh::float_rows) {
+                if (this->geo.area_mag.extent(0) != 0) {
+                    const double magnitude = this->geo.area_mag(f);
+                    area_mag = magnitude;
+                    if (magnitude == 0) return State{};
+                    const Vec d = this->geo.separation(o, j);
+                    const double d2 = dot(d, d);
+                    const Vec n = d * (1.0 / Kokkos::sqrt(d2));
+                    const Vec fc = this->geo.face_centroid_of(f);
+                    const Vec wf = FaceFlux<1, true>::face_velocity_from(fc, d, d2, velocity(o), velocity(j));
+                    const State L = pass_side(o, fc - this->geo.row(this->geo.centroid, o), fallbacks_o);
+                    const State R = pass_side(j, fc - d - this->geo.row(this->geo.centroid, j), fallbacks_j);
+                    State F;
+                    if constexpr (LUNA_FLUX_LEVER == 3 && std::is_same_v<Riemann, HLLC> && std::is_same_v<typename P::riemann, double>)
+                        F = HLLC::flux_lever<D>(L, R, n, wf, this->gas, this->prim(o, V), this->prim(j, V));
+                    else
+                        F = this->solve(L, R, n, wf, this->gas);
+                    for (int v = 0; v < V; ++v) F[v] *= magnitude;
+                    return F;
+                }
+            }
             const Vec a = this->geo.area_of(f);
             double magnitude, inv_magnitude;
             if constexpr (LUNA_FLUX_LEVER == 2) {  // |A| and 1 / |A| from one estimate and a Newton step
@@ -2124,7 +2269,7 @@ public:
             const std::size_t old_bytes = sizeof(OldFace) * static_cast<std::size_t>(old_cap);
             if constexpr (detail::has_pin_tail<Mesh>::value) {
                 // Headroom covers move() + update_cells() (~229 B/cell) and fused mag + F for grad16f (~223 B/cell).
-                const std::size_t mag_est = cache_magnitudes_ ? sectors(sizeof(double) * static_cast<std::size_t>(old_cap)) : 0;
+                const std::size_t mag_est = (cache_magnitudes_ && !has_scalar_area()) ? sectors(sizeof(double) * static_cast<std::size_t>(old_cap)) : 0;
                 const std::size_t half_f = sectors(sizeof(FluxStore) * V * static_cast<std::size_t>(old_cap / 2 + 1));
                 const std::size_t headroom = std::max<std::size_t>(static_cast<std::size_t>(n_) * 240, mag_est + half_f);
                 packed = OldFacesBorrowed(reinterpret_cast<OldFace*>(mesh_->pin_tail(old_bytes, headroom).data()), old_cap);
@@ -2166,7 +2311,7 @@ public:
         const Geometry geo = geometry_;
         const auto q = q_;
         const auto counts = fallback_counts_;
-        const bool keep = cache_magnitudes_;
+        const bool keep = cache_magnitudes_ && !has_scalar_area();
         // Fast single-pass unmatched collection + L2 open-addressed (o, j) re-match (100% CUDA bit-reproducible!).
         const std::size_t prefix_room = static_cast<std::size_t>(n_) * 224;
         const int prefix_ints = static_cast<int>(prefix_room / sizeof(int));
@@ -2416,8 +2561,17 @@ public:
                 "hydro::fluxes_one_pass", Kokkos::RangePolicy<ExecSpace>(exec_, f_start, f_end), KOKKOS_LAMBDA(int f) {
                     int fallbacks = 0;
                     const int o = geo.owner_of(f), j = geo.neighbour_of(f);
-                    const Vec a = geo.area_of(f), fc = geo.face_centroid_of(f), d = geo.separation(o, j);
-                    if (keep) mag(f) = Kokkos::sqrt(dot(a, a));
+                    const Vec fc = geo.face_centroid_of(f), d = geo.separation(o, j);
+                    Vec a{};
+                    const bool scalar_a = !Mesh::float_rows && geo.area_mag.extent(0) != 0;
+                    if (scalar_a) {
+                        const double m = geo.area_mag(f);
+                        const double d2 = dot(d, d);
+                        a = (m != 0.0 && d2 > 0.0) ? d * (m / Kokkos::sqrt(d2)) : Vec{};
+                    } else {
+                        a = geo.area_of(f);
+                        if (keep) mag(f) = Kokkos::sqrt(dot(a, a));
+                    }
                     int o_old = -1, j_old = -1;
                     Vec a_old{}, fc_old{};
                     if (f < old_eff) packed(f).unpack(o_old, j_old, a_old, fc_old);
@@ -2629,8 +2783,8 @@ public:
         const bool next_prims = pass == 1 || motion_ == Motion::static_mesh;
         const auto prim = prims_;
         const Gas gas = gas_;
-        // The magnitudes the next sweep reads: from a moving step's second pass, or once on a static mesh.
-        const bool keep = cache_magnitudes_ && (pass == 1 || (motion_ == Motion::static_mesh && !magnitudes_valid_));
+        // The magnitudes the next sweep reads: skipped when scalar_areas already stores |area| on the mesh.
+        const bool keep = cache_magnitudes_ && !has_scalar_area() && (pass == 1 || (motion_ == Motion::static_mesh && !magnitudes_valid_));
         const auto mag = magnitudes_;
         const auto counts = fallback_counts_;
         Kokkos::deep_copy(exec_, Kokkos::subview(fallback_counts_, pass), 0LL);
