@@ -87,7 +87,6 @@ public:
         if (o.kernel == Kernel::cuda) throw std::invalid_argument("GridFiniteVolume: Kernel::cuda needs Kokkos's CUDA backend");
 #endif
         U_ = Fields("grid_U", D + 2, cells_);
-        U_next_ = Fields("grid_U_next", D + 2, cells_);
         W_ = Fields("grid_W", D + 2, cells_);
         W_next_ = Fields("grid_W_next", D + 2, cells_);
         if (o.split) {
@@ -149,7 +148,7 @@ public:
         W.cells = cells_;
         for (int a = 0; a < 3; ++a) W.n[a] = n_[a];
         W.boundary = o_.boundary;
-        const Arrays a{U_.data(), U_next_.data(), W_next_.data()};
+        const Arrays a{U_.data(), U_.data(), W_next_.data()};
         HalfField<D> H;
         H.H = H_.data();
         H.cells = half_cells_;
@@ -157,7 +156,8 @@ public:
         if (o_.kernel == Kernel::cuda) {
 #if defined(KOKKOS_ENABLE_CUDA)
             Kokkos::deep_copy(exec_, key_, ~0ULL);
-            step_cuda<D, Riemann>(exec_.cuda_stream(), W, H, o_.split, o_.specialise, o_.bounded, a, p_, dt, tile_, tiles_, key_.data());
+            const bool custom_tile = o_.tile[0] > 0 || o_.tile[1] > 0 || o_.tile[2] > 0;
+            step_cuda<D, Riemann>(exec_.cuda_stream(), W, H, o_.split, o_.specialise, o_.bounded, a, p_, dt, tile_, tiles_, key_.data(), custom_tile);
             from_key_ = true;
 #endif
         } else {
@@ -185,7 +185,6 @@ public:
             }
             from_key_ = false;
         }
-        std::swap(U_, U_next_);
         std::swap(W_, W_next_);
     }
 
@@ -230,7 +229,7 @@ private:
     int team_size_ = 1;        // threads of a team: a tile's cells on a device, what the host allows there
     bool whole_tiles_ = true;  // the tiles divide the grid on every axis
     long cells_ = 0;
-    Fields U_, U_next_, W_, W_next_, H_;
+    Fields U_, W_, W_next_, H_;
     long half_cells_ = 0;
     int half_m_[3] = {1, 1, 1};
     Kokkos::View<double, Memory> dt_;

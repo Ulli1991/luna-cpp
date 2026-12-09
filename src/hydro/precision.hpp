@@ -6,6 +6,8 @@
 #include <type_traits>
 #if defined(KOKKOS_ENABLE_CUDA)
 #include <cuda_fp16.h>
+#elif defined(KOKKOS_ENABLE_HIP)
+#include <hip/hip_fp16.h>
 #endif
 
 // Precision policy, stage 0 (compile time): picks the storage types of hydro::FiniteVolume<D, Exec, Riemann, P> (finite_volume.hpp).
@@ -58,7 +60,7 @@ namespace half {
 // float -> IEEE binary16 bits, round to nearest even.
 // Used by: FiniteVolume::Sweep (stores each gradient component, scaled by power_of_two(k)).
 KOKKOS_INLINE_FUNCTION std::uint16_t from_float(float f) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __half_as_ushort(__float2half_rn(f));
 #else
     const std::uint32_t x = Kokkos::bit_cast<std::uint32_t>(f);
@@ -86,7 +88,7 @@ KOKKOS_INLINE_FUNCTION std::uint16_t from_float(float f) {
 // IEEE binary16 bits -> float, the inverse of from_float.
 // Used by: FiniteVolume::FaceFlux (reads gradients, then multiplies by power_of_two(-k)).
 KOKKOS_INLINE_FUNCTION float to_float(std::uint16_t h) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __half2float(__ushort_as_half(h));
 #else
     const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16;
@@ -134,5 +136,37 @@ constexpr int row_width(int count) {
     constexpr int per_sector = 32 / static_cast<int>(sizeof(T));
     return (count + per_sector - 1) / per_sector * per_sector;
 }
+
+// Portable streaming/read-only load & store intrinsics (L2 cache-eviction control on CUDA/HIP).
+namespace gpu {
+template <class T>
+KOKKOS_INLINE_FUNCTION T ld_ro(const T* p) {
+#if defined(__CUDA_ARCH__)
+    return __ldg(p);
+#else
+    return *p;
+#endif
+}
+template <class T>
+KOKKOS_INLINE_FUNCTION T ld_cs(const T* p) {
+#if defined(__CUDA_ARCH__)
+    return __ldcs(p);
+#elif defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_nontemporal_load(p);
+#else
+    return *p;
+#endif
+}
+template <class T>
+KOKKOS_INLINE_FUNCTION void st_cs(T* p, T v) {
+#if defined(__CUDA_ARCH__)
+    __stcs(p, v);
+#elif defined(__HIP_DEVICE_COMPILE__)
+    __builtin_nontemporal_store(v, p);
+#else
+    *p = v;
+#endif
+}
+}  // namespace gpu
 
 }  // namespace hydro

@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -76,6 +77,81 @@ struct DeviceMemory {
         peak = current;
         at_peak.clear();
         for (const auto& [p, entry] : live) at_peak[entry.first] += entry.second;
+    }
+};
+
+// Opt-in per-kernel Kokkos Tools profiler (--kernels): zero overhead when off; when active during stepping, fences
+// around every parallel_for / parallel_reduce / parallel_scan / deep_copy and prints a sorted table of every kernel
+// across both luna-cpp and voronoi-cpp with ms/step, %, calls/step, ns/cell, and M cell updates/s.
+struct KernelTimers {
+    struct Entry {
+        double ms = 0.0;
+        long long calls = 0;
+    };
+    static inline bool on = false, active = false;
+    static inline std::unordered_map<std::string, Entry> totals;
+    static inline std::vector<std::string> stack_name;
+    static inline std::vector<std::chrono::steady_clock::time_point> stack_t0;
+
+    static void push(const char* name) {
+        if (!active) return;
+        Kokkos::fence();
+        stack_name.emplace_back(name && *name ? name : "<unnamed>");
+        stack_t0.push_back(std::chrono::steady_clock::now());
+    }
+    static void pop() {
+        if (!active || stack_name.empty()) return;
+        Kokkos::fence();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - stack_t0.back()).count();
+        auto& e = totals[stack_name.back()];
+        e.ms += ms;
+        e.calls += 1;
+        stack_name.pop_back();
+        stack_t0.pop_back();
+    }
+    static void begin_k(const char* name, std::uint32_t, std::uint64_t*) { push(name); }
+    static void end_k(std::uint64_t) { pop(); }
+    static void begin_dc(Kokkos_Profiling_SpaceHandle, const char* dst, const void*, Kokkos_Profiling_SpaceHandle,
+                         const char* src, const void*, std::uint64_t) {
+        if (!active) return;
+        std::string label = std::string("deep_copy:") + (dst && *dst ? dst : "?") + "<-" + (src && *src ? src : "?");
+        push(label.c_str());
+    }
+    static void end_dc() { pop(); }
+    static void start() {
+        on = true;
+        Kokkos::Tools::Experimental::set_begin_parallel_for_callback(begin_k);
+        Kokkos::Tools::Experimental::set_end_parallel_for_callback(end_k);
+        Kokkos::Tools::Experimental::set_begin_parallel_reduce_callback(begin_k);
+        Kokkos::Tools::Experimental::set_end_parallel_reduce_callback(end_k);
+        Kokkos::Tools::Experimental::set_begin_parallel_scan_callback(begin_k);
+        Kokkos::Tools::Experimental::set_end_parallel_scan_callback(end_k);
+        Kokkos::Tools::Experimental::set_begin_deep_copy_callback(begin_dc);
+        Kokkos::Tools::Experimental::set_end_deep_copy_callback(end_dc);
+    }
+    static void set_active(bool v) {
+        if (!on) return;
+        Kokkos::fence();
+        if (v) totals.clear();
+        active = v;
+    }
+    static void report(long long n, long long steps) {
+        if (!on || steps <= 0) return;
+        set_active(false);
+        std::vector<std::pair<std::string, Entry>> rows(totals.begin(), totals.end());
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+        double total_ms = 0.0;
+        for (const auto& [_, e] : rows) total_ms += e.ms;
+        const double step_tot = total_ms / steps;
+        std::cout << "kernels: steps=" << steps << " sum_ms_per_step=" << step_tot
+                  << " sum_M_cell_updates_per_s=" << (step_tot > 0 ? double(n) / (step_tot * 1e-3) / 1e6 : 0.0) << "\n";
+        for (const auto& [name, e] : rows) {
+            const double ms_step = e.ms / steps;
+            const double pct = total_ms > 0 ? 100.0 * e.ms / total_ms : 0.0;
+            const double mcps = ms_step > 0 ? double(n) / (ms_step * 1e-3) / 1e6 : 0.0;
+            std::printf("  kernel %-42s %7.3f ms/step (%5.1f%%)  %5.2fx/step  %6.3f ns/cell  %8.1f M/s\n",
+                        name.c_str(), ms_step, pct, double(e.calls) / steps, ms_step * 1e6 / n, mcps);
+        }
     }
 };
 
@@ -340,6 +416,7 @@ void run(const Options& o, Points points) {
     long long steps = 0, fallbacks = 0, most_fallbacks = 0, steps_with_fallbacks = 0;
     int next = 1;
     Kokkos::Timer wall;
+    KernelTimers::set_active(true);
     while (t < sedov.t_end() && (o.max_steps == 0 || steps < o.max_steps)) {
         // --phases: each phase fenced and timed (Timings); otherwise one wall time a step, ended by the fence of fallbacks().
         Kokkos::Timer step_timer;
@@ -376,6 +453,7 @@ void run(const Options& o, Points points) {
     }
     exec.fence();
     const double wall_s = wall.seconds();
+    KernelTimers::report(n, steps);
     if (t < sedov.t_end()) write(next, t);
     DeviceMemory::phase("steps", n);
     const Totals after = totals(fv);
@@ -587,6 +665,7 @@ void run_precision(const Options& o, const Points& points) {
     if constexpr (std::is_same_v<R, hydro::HLLC>) {
         if (p == "grad32") return run<hydro::Grad32, R>(o, points);
         if (p == "grad16") return run<Precision<double, Half>, R>(o, points);
+        if (p == "grad16f") return run<Precision<double, Half, float>, R>(o, points);
         if (p == "riemann32") return run<Precision<double, float, double, float>, R>(o, points);
         if (p == "single") return run<Precision<double, float, float, float>, R>(o, points);
         if (p == "mixed") return run<Precision<float, float, float>, R>(o, points);
@@ -614,6 +693,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (flag(argc, argv, "--memory", "") == "1") DeviceMemory::start();
+    if (flag(argc, argv, "--kernels", "") == "1") KernelTimers::start();
     Options o;
     o.side = std::stoi(args[0]);
     o.kind = args[1];

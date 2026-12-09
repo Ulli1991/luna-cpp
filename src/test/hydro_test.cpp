@@ -809,16 +809,18 @@ void regularisation_bitwise_tests(Check& check) {
             set_state(fv_step, m_step, q_init);
             const double dt1 = fv_step.time_step(0.3);
             const auto w_h = to_host(fv_step.point_velocities());
+            const auto c_h = to_host(m_step.centroid());
             const auto x_h = to_host(fv_step.positions());
             Kokkos::View<double* [3], Kokkos::LayoutRight, Kokkos::HostSpace> w_before("w_before_copy", n),
-                x_before("x_before_copy", n);
+                c_before("c_before_copy", n), x_before("x_before_copy", n);
             Kokkos::deep_copy(w_before, w_h);
+            Kokkos::deep_copy(c_before, c_h);
             Kokkos::deep_copy(x_before, x_h);
             const auto box = m_step.sides();
             fv_step.step(dt1);
             const auto perm = to_host(m_step.permutation());
             const auto x_after = to_host(fv_step.positions());
-            const auto w_after = to_host(fv_step.point_velocities());
+            const auto w_after = to_host(fv_step.point_velocities());  // aliases old_centroid_ during moving order-1 step
             int row_bit_diffs = 0;
             for (int i = 0; i < n; ++i) {
                 const int old_i = perm(i);
@@ -826,13 +828,13 @@ void regularisation_bitwise_tests(Check& check) {
                     const double expected_x =
                         static_cast<double>(exact_predicates::snap(x_before(old_i, a) + dt1 * w_before(old_i, a), box, a)) *
                         box.step;
-                    const double got_x = x_after(i, a), got_w = w_after(i, a), exp_w = w_before(old_i, a);
+                    const double got_x = x_after(i, a), got_c = w_after(i, a), exp_c = c_before(old_i, a);
                     row_bit_diffs += std::memcmp(&got_x, &expected_x, sizeof(double)) != 0;
-                    row_bit_diffs += std::memcmp(&got_w, &exp_w, sizeof(double)) != 0;
+                    row_bit_diffs += std::memcmp(&got_c, &exp_c, sizeof(double)) != 0;
                 }
             }
             check.expect(fv_step.mesh_stats().resorts == 1 && row_bit_diffs == 0,
-                         "follow_resort carries x and w rows 0-ulp through independent host permutation (" +
+                         "follow_resort carries x and old_centroid/w rows 0-ulp through independent host permutation (" +
                              std::to_string(row_bit_diffs) + " bit diffs)");
         }
 

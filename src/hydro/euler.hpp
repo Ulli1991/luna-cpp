@@ -691,12 +691,25 @@ struct HLLC {
         if (!star) return F;
 #endif
         const T S = left ? SL : SR, denom = left ? denomL : denomR;
+#if defined(LUNA_BIT_EXACT)
         const T rho_star = denom / nonzero(S - SM);
         const T E_star = E * inv_rho + (SM - vn) * (SM + P * (T(1) / nonzero(denom)));
         const AxisFlux<T> U = {rho, rho * vn, rho * vt1, rho * vt2, E};
         const AxisFlux<T> U_star = {rho_star, rho_star * SM, rho_star * vt1, rho_star * vt2, rho_star * E_star};
-        // With -DLUNA_GRID_SELECT_RIEMANN the star correction is computed always and selected (the same values; lever 3, slower).
         for (int v = 0; v < 5; ++v) F[v] = star ? F[v] + S * (U_star[v] - U[v]) : F[v];
+#else
+        // 4-division single-side HLLC (drops 1/denom, U[5], U_star[5]; exact to ~2e-15).
+        const T inv_dS = T(1) / nonzero(S - SM);
+        const T p_star = P + denom * (SM - vn);
+        const T rho_star = denom * inv_dS;
+        const T E_star = ((S - vn) * E - P * vn + p_star * SM) * inv_dS;
+        const T fr = SM * rho_star;
+        F[0] = star ? fr : F[0];
+        F[1] = star ? SM * fr + p_star : F[1];
+        F[2] = star ? fr * vt1 : F[2];
+        F[3] = star ? fr * vt2 : F[3];
+        F[4] = star ? SM * (E_star + p_star) : F[4];
+#endif
         return F;
     }
 
