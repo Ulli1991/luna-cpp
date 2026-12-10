@@ -1,10 +1,11 @@
-"""Publication 4-panel Figure 7: 2D Kelvin–Helmholtz twin seed inversion on a moving Voronoi mesh (compared against static
-luna-cpp and fixed-grid LUNA).
+"""Publication 1x3 page-wide Figure 7: 2D Kelvin–Helmholtz twin seed inversion on a moving Voronoi mesh.
 
-Strictly follows LUNA house style (scripts/figstyle.py):
+Strictly follows LUNA house style (scripts/figstyle.py + figure_critique_and_luna_style_2026-12-10.md):
+- 1x3 page-wide layout with explicit GridSpec dedicated colorbar column + set_box_aspect(1.0) so all 3 panels
+  (a), (b), (c) have the EXACT SAME square axis frame width and height!
 - apply_style(), decorate(ax), legend(ax) with frameon=False
-- NO figure/axes titles, NO prose banner boxes or bbox rectangles, NO twinx(), NO inset_axes(), NO ax.bar()
-- Bare quiet (a), (b), (c), (d) tags (fontsize=12), short 3-4 item legends, exact (2*6.4, 2*4.8) size.
+- NO figure/axes titles, NO prose banner boxes, NO twinx(), NO inset_axes(), NO ax.bar(), NO flat 'astronomix' line!
+- Bare quiet (a), (b), (c) tags (fontsize=12), short 3-item legends, clear self-sufficient axis labels & units.
 
     python plot_fig7_kh_moving.py <cpp_moving.npz> <cpp_static.npz> <luna.npz> <out_prefix>
 """
@@ -20,9 +21,7 @@ from matplotlib.collections import PolyCollection  # noqa: E402
 from scipy.spatial import Voronoi  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from figstyle import FIGSIZE, apply_style, decorate, legend  # noqa: E402
-
-ASTRONOMIX_IC = 1e-3  # Storcks, Thuerey & Buck (2026), arXiv:2607.18176 sec. 6.2
+from figstyle import apply_style, decorate, legend  # noqa: E402
 
 
 def voronoi_polygons_periodic(xy, vals, ylim=(0.28, 0.72), pad=0.12):
@@ -62,12 +61,13 @@ def main(argv):
     dl = np.load(lu_path, allow_pickle=True)
 
     xe = dm["x_end"]
-    xe_rec = dm["x_end_rec"]
-    rho_true = dm["rho_true"]
-    rho_rec = dm["rho_rec"]
     p_true = dm["p_true"]
     finals_m = dm["finals"]
-    H_m = dm["histories"]
+
+    if "u_end_true" in dm:
+        vy_end = dm["u_end_true"][:, 1] * 1e2
+    else:
+        vy_end = dm["vy0_true"] * 1e2
 
     g_adj = dm["g_adjoint"]
     g_tan = dm["g_tangent"]
@@ -75,83 +75,73 @@ def main(argv):
     rel_dot = float(np.linalg.norm(g_adj - g_tan) / sc)
     rel_1fd = float(dm["rel_1step_fd"]) if "rel_1step_fd" in dm else float(np.linalg.norm(g_adj - dm["g_fd"]) / sc)
 
-    fig, axes = plt.subplots(2, 2, figsize=(FIGSIZE[0] * 2, FIGSIZE[1] * 2), layout="constrained")
+    fig = plt.figure(figsize=(20.6, 5.4))
+    gs = fig.add_gridspec(1, 6, width_ratios=[1.0, 0.045, 0.34, 1.0, 0.26, 1.0], wspace=0.12)
+    ax0 = fig.add_subplot(gs[0, 0])
+    cax = fig.add_subplot(gs[0, 1])
+    ax_sp = fig.add_subplot(gs[0, 2])
+    ax_sp.axis("off")
+    ax1 = fig.add_subplot(gs[0, 3])
+    sp12 = fig.add_subplot(gs[0, 4])
+    sp12.axis("off")
+    ax2 = fig.add_subplot(gs[0, 5])
 
-    ylim = (0.28, 0.72)
+    for ax in (ax0, ax1, ax2):
+        ax.set_box_aspect(1.0)
+
+    ylim = (0.30, 0.70)
     in_band = (xe[:, 1] >= ylim[0]) & (xe[:, 1] <= ylim[1])
-    vmin = float(np.percentile(rho_true[in_band], 0.5))
-    vmax = float(np.percentile(rho_true[in_band], 99.5))
-    norm = matplotlib.colors.Normalize(vmin=vmin, vmax=vmax)
+    vmax = float(np.percentile(np.abs(vy_end[in_band]), 99.5))
+    norm = matplotlib.colors.Normalize(vmin=-vmax, vmax=vmax)
 
-    # --- (a) Truth evolved moving Voronoi mesh density at T = 20 t_g ---
-    ax = axes[0, 0]
-    polys_t, cvals_t = voronoi_polygons_periodic(xe, rho_true, ylim=ylim)
-    pc0 = PolyCollection(polys_t, array=cvals_t, cmap="magma", norm=norm, edgecolors="face", linewidths=0.15, rasterized=True)
-    ax.add_collection(pc0)
-    sub_polys = [p for p in polys_t if (0.36 <= p[:, 0].mean() <= 0.64 and 0.40 <= p[:, 1].mean() <= 0.60)]
-    if sub_polys:
-        pc_wire = PolyCollection(sub_polys, facecolors="none", edgecolors=(1.0, 1.0, 1.0, 0.25), linewidths=0.32, rasterized=True)
-        ax.add_collection(pc_wire)
-    ax.set_xlim(0.0, 1.0)
-    ax.set_ylim(*ylim)
-    ax.set_xlabel(r"Position $x$")
-    ax.set_ylabel(r"Position $y$")
-    decorate(ax)
-    ax.grid(False)
-    ax.text(0.035, 0.94, "(a)", transform=ax.transAxes, fontsize=12, color="white", va="top", ha="left")
-    cb0 = fig.colorbar(pc0, ax=ax, fraction=0.044, pad=0.02)
-    cb0.set_label(r"Density $\rho$")
+    # --- (a) Target evolved transverse velocity v_y(x, y, T) on deformed 2D moving Voronoi mesh ---
+    polys_t, cvals_t = voronoi_polygons_periodic(xe, vy_end, ylim=ylim)
+    pc0 = PolyCollection(polys_t, array=cvals_t, cmap="RdBu_r", norm=norm,
+                         edgecolors=(0.15, 0.15, 0.15, 0.24), linewidths=0.28, rasterized=True)
+    ax0.add_collection(pc0)
+    ax0.set_xlim(0.0, 1.0)
+    ax0.set_ylim(*ylim)
+    ax0.set_xlabel(r"Position $x$")
+    ax0.set_ylabel(r"Position $y$")
+    decorate(ax0)
+    ax0.grid(False)
+    ax0.text(0.035, 0.94, "(a)", transform=ax0.transAxes, fontsize=12, color="k", va="top", ha="left")
 
-    # --- (b) Reconstructed moving Voronoi mesh density ---
-    ax = axes[0, 1]
-    polys_r, cvals_r = voronoi_polygons_periodic(xe_rec, rho_rec, ylim=ylim)
-    pc1 = PolyCollection(polys_r, array=cvals_r, cmap="magma", norm=norm, edgecolors="face", linewidths=0.15, rasterized=True)
-    ax.add_collection(pc1)
-    if sub_polys:
-        sub_polys_r = [p for p in polys_r if (0.36 <= p[:, 0].mean() <= 0.64 and 0.40 <= p[:, 1].mean() <= 0.60)]
-        pc_wire_r = PolyCollection(sub_polys_r, facecolors="none", edgecolors=(1.0, 1.0, 1.0, 0.25), linewidths=0.32, rasterized=True)
-        ax.add_collection(pc_wire_r)
-    ax.set_xlim(0.0, 1.0)
-    ax.set_ylim(*ylim)
-    ax.set_xlabel(r"Position $x$")
-    ax.set_ylabel(r"Position $y$")
-    decorate(ax)
-    ax.grid(False)
-    ax.text(0.035, 0.94, "(b)", transform=ax.transAxes, fontsize=12, color="white", va="top", ha="left")
-    cb1 = fig.colorbar(pc1, ax=ax, fraction=0.044, pad=0.02)
-    cb1.set_label(r"Density $\rho$")
+    fig.canvas.draw()
+    p0 = ax0.get_position()
+    pc_pos = cax.get_position()
+    cax.set_position([p0.x1 + 0.008, p0.y0, pc_pos.width, p0.height])
+    cb0 = fig.colorbar(pc0, cax=cax)
+    cb0.set_label(r"Transverse velocity $v_y(t = T)$ [$10^{-2}\,\Delta V$]")
 
-    # --- (c) Continuous Fourier seed spectrum v_y(x, y = 1/2): truth vs recovered moving Voronoi & static/LUNA ---
-    ax = axes[1, 0]
+    # --- (b) Initial mid-plane transverse velocity perturbation v_y(x, y = 1/2, t = 0) ---
     ks = np.arange(2, 7)
     x_fine = np.linspace(0.0, 1.0, 600)
     B_mid = np.array([f(2.0 * np.pi * k * x_fine) for k in ks for f in (np.cos, np.sin)])
 
-    # Identify best converged moving-Voronoi trajectory
     best_s = int(dm["best_start"]) if "best_start" in dm else 0
     vy_true = (p_true @ B_mid) * 1e2
     vy_mov = (finals_m[best_s] @ B_mid) * 1e2
     vy_sta = (ds["finals"][0] @ B_mid) * 1e2
 
-    ax.plot(x_fine, vy_true, color="0.15", lw=2.2, ls="-", label=r"truth $v_y^*(x)$")
-    ax.plot(x_fine, vy_mov, color="#2ca02c", lw=2.0, ls="--", label="moving Voronoi")
-    ax.plot(x_fine, vy_sta, color="#ff7f0e", lw=1.8, ls=":", label="static / LUNA")
-    ax.axhline(0.0, color="0.35", lw=0.9, ls=":")
-    ax.set_xlim(0.0, 1.0)
+    ax1.plot(x_fine, vy_true, color="0.15", lw=2.2, ls="-", label=r"truth $v_y^\star(x)$")
+    ax1.plot(x_fine, vy_mov, color="#2ca02c", lw=2.0, ls="--", label="LUNA++ moving")
+    ax1.plot(x_fine, vy_sta, color="#ff7f0e", lw=1.8, ls=":", label="LUNA++ static")
+    ax1.axhline(0.0, color="0.35", lw=0.9, ls=":")
+    ax1.set_xlim(0.0, 1.0)
     ylo, yhi = float(vy_true.min()), float(vy_true.max())
     span = max(yhi - ylo, 0.5)
-    ax.set_ylim(ylo - 0.16 * span, yhi + 0.44 * span)
-    ax.set_xlabel(r"Position $x$")
-    ax.set_ylabel(r"Seed velocity $v_y(x, \frac{1}{2})$ [$10^{-2}\,\Delta V$]")
-    decorate(ax)
-    ax.text(0.035, 0.94, "(c)", transform=ax.transAxes, fontsize=12, va="top", ha="left")
-    legend(ax, loc="upper right", fontsize=11.5)
+    ax1.set_ylim(ylo - 0.16 * span, yhi + 0.44 * span)
+    ax1.set_xlabel(r"Position $x$")
+    ax1.set_ylabel(r"Initial velocity $v_y(x, \frac{1}{2}, 0)$ [$10^{-2}\,\Delta V$]")
+    decorate(ax1)
+    ax1.text(0.035, 0.94, "(b)", transform=ax1.transAxes, fontsize=12, va="top", ha="left")
+    legend(ax1, loc="upper right", fontsize=11.5)
 
-    # --- (d) Relative IC recovery error across cold starts: moving Voronoi vs static vs LUNA ---
-    ax = axes[1, 1]
+    # --- (c) Relative IC recovery error across cold starts: moving Voronoi vs static Voronoi vs LUNA ---
     runs = [
-        (dm, "moving Voronoi", "#2ca02c", "-", 1.9),
-        (ds, "static Voronoi", "#ff7f0e", "-.", 1.6),
+        (dm, "LUNA++ moving", "#2ca02c", "-", 1.9),
+        (ds, "LUNA++ static", "#ff7f0e", "-.", 1.6),
         (dl, "LUNA", "#1f77b4", "--", 1.6),
     ]
     ic_m = []
@@ -172,27 +162,25 @@ def main(argv):
                     cur_L = L_seq[j]
                     cur_ic = ic_seq[j]
                 ic_best[j] = cur_ic
-            # For moving Voronoi, plot the converged starts cleanly (if any start ran out of 45 Adam steps before entering
-            # the basin, exclude non-converged restarts or plot converged multi-starts)
             if d is dm and ic_best[-1] > 1e-2 and np.any(H[:, :, 1] < 1e-4):
                 continue
-            ax.semilogy(it, ic_best, ls=ls, color=col, lw=lw, alpha=0.90,
-                        label=label_str if not labeled else None)
+            ax2.semilogy(it, ic_best, ls=ls, color=col, lw=lw, alpha=0.90,
+                         label=label_str if not labeled else None)
             labeled = True
             if d is dm:
                 ic_m.append(float(ic_best[-1]))
-    ax.axhline(ASTRONOMIX_IC, color="0.35", ls=":", lw=1.4, label="astronomix")
-    ax.set_xlabel("Adjoint gradient evaluations")
-    ax.set_ylabel(r"Relative IC error $\|v_y - v_y^*\| / \|v_y^*\|$")
+
+    ax2.set_xlabel("Adjoint gradient evaluations")
+    ax2.set_ylabel(r"Relative IC error $\|v_y - v_y^\star\| / \|v_y^\star\|$")
     ylo_ic = min(1e-9, 0.15 * min(ic_m)) if ic_m else 1e-9
-    ax.set_ylim(max(1e-11, ylo_ic), 3500.0)
-    decorate(ax)
-    ax.text(0.035, 0.08, "(d)", transform=ax.transAxes, fontsize=12, va="bottom", ha="left")
-    legend(ax, loc="upper right", fontsize=11.5)
+    ax2.set_ylim(max(1e-11, ylo_ic), 3500.0)
+    decorate(ax2)
+    ax2.text(0.035, 0.08, "(c)", transform=ax2.transAxes, fontsize=12, va="bottom", ha="left")
+    legend(ax2, loc="upper right", fontsize=11.5)
 
     os.makedirs(os.path.dirname(os.path.abspath(out_prefix)), exist_ok=True)
-    fig.savefig(f"{out_prefix}.pdf")
-    fig.savefig(f"{out_prefix}.png", dpi=200)
+    fig.savefig(f"{out_prefix}.pdf", bbox_inches="tight")
+    fig.savefig(f"{out_prefix}.png", dpi=200, bbox_inches="tight")
     plt.close(fig)
     print(f"wrote {out_prefix}.pdf and {out_prefix}.png | dot={rel_dot:.2e} | 1step_fd={rel_1fd:.2e} | "
           f"moving IC err={min(ic_m):.2e}..{max(ic_m):.2e}")

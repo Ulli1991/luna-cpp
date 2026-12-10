@@ -373,6 +373,7 @@ def main(argv):
     best_start = int(np.argmin([np.linalg.norm(fp - ps) for fp in finals]))
     fin_rec = r.forward(U0_of(finals[best_start], vx, B))
     res.update(best_start=best_start, rho_true=rho_true, rho_rec=fin_rec["Q"][:, 0] / fin_rec["vol"],
+               u_end_true=u_obs, u_end_rec=fin_rec["Q"][:, 1:3] / fin_rec["Q"][:, :1],
                vol_true=fin["vol"], vol_rec=fin_rec["vol"], x0=X0, jitter=jitter,
                x_end=fin["x"], x_end_rec=fin_rec["x"],
                vy0_true=ps @ B, vy0_rec=finals[best_start] @ B,

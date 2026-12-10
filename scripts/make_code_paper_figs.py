@@ -1,14 +1,28 @@
-"""Generate Figures 1 to 6 of the luna-cpp short paper into code_paper_figs/.
+"""Generate all 8 code-paper figures of LUNA++ (luna-cpp) into code_paper_figs/.
 
-Follows LUNA house style (scripts/figstyle.py):
+Strictly follows LUNA house style (scripts/figstyle.py + figure_critique_and_luna_style_2026-12-10.md)
+and all Ulli requests:
+- Curves named LUNA++ (LUNA++ moving, LUNA++ static, LUNA++ 1-pass ALE, LUNA++ 2-pass Heun) across ALL plots!
 - apply_style(), decorate(ax), legend(ax) with frameon=False
-- NO ax.set_title / fig.suptitle / prose banner boxes
-- Bare quiet (a), (b), (c), (d) tags (fontsize=12, no bbox) where multi-panel
-- NO twinx() dual y-axes, NO inset_axes(), Unicode en-dashes (–)
-- Exact (N_col * 6.4, N_row * 4.8) dimensions (or standard LUNA aspect)
-
-Usage:
-    /u/uli/jax-env/bin/python scripts/make_code_paper_figs.py [1 2 3 4 5 6]
+- NO ax.set_title / fig.suptitle / prose banner boxes / bbox rectangles
+- Bare quiet (a), (b), (c)... tags (fontsize=12, no bbox)
+- NO twinx() dual y-axes, NO inset_axes(), NO ax.bar() bar charts, Unicode en-dashes (–)
+- Strict power-of-two labels on x-axes everywhere (32, 64, 128, 256, 512, 1024...; 64^2..4096^2; 32^3..512^3)!
+- Exact layouts & panel contents:
+  * Fig. 1: 3x3 (Sod 512, Shu–Osher 1024, Woodward–Colella 2048 comparing LUNA++ moving & static, LUNA, AREPO,
+    kernel-equilibrated GIZMO MFM, GIZMO MFV, OpenGadget-3 WC4 SPH, and Exact / AthenaK PPMX)
+  * Fig. 2: 1x4 single row (a) Titarev–Toro wave train (2048 vs LUNA/AthenaK 65536), (b) Titarev–Toro L1(rho)
+    vs 512..16384, (c) full LeBlanc shock tube (1024), (d) LeBlanc contact & shock zoom — with ALL codes' legend
+    ONLY in the right-most / bottom-right panel (d)!
+  * Fig. 3: 1x2 (1D smooth wave 256..16384; 3D Yee vortex 32^3..256^3 1-pass ALE vs 2-pass Heun)
+  * Fig. 4: 1x3 with matched square axis boxes & dedicated colorbar cax: (a) 2048^2 KH roll-up, (b) 1024^2 billow zoom,
+    (c) McNally et al. (2012) KH instability mode-amplitude growth M(t) across codes (LUNA++ moving & static, LUNA,
+    AREPO, GIZMO MFM, GIZMO MFV, AthenaK PPMX, Pencil 4096^2)
+  * Fig. 5: 1x4 single row with matched square axis boxes & dedicated colorbar cax (3D 256^3 Sedov slice + n(r), v_r(r), P(r))
+  * Fig. 6: 3x2 (Gcell updates/s across 1D/2D/3D, 3D peak GPU memory, 2D & 3D Forward/JVP/VJP Gcell updates/s)
+    with STRICT power-of-two x-axis ticks on every panel!
+  * Fig. 7: 1x3 with matched square axis boxes & dedicated colorbar cax (2D moving-Voronoi KH twin seed inversion)
+  * Fig. 8: 1x4 single row with matched square axis boxes & dedicated colorbar cax (3D moving-Voronoi Mach-3.5 field inference)
 """
 import csv
 import glob
@@ -17,6 +31,7 @@ import json
 import os
 import re
 import statistics
+import subprocess
 import sys
 from collections import defaultdict
 
@@ -26,7 +41,6 @@ import matplotlib.colors
 import matplotlib.ticker
 import numpy as np
 from matplotlib.collections import LineCollection, PolyCollection
-from matplotlib.lines import Line2D
 from scipy.spatial import Voronoi, cKDTree
 
 matplotlib.use("Agg")
@@ -47,10 +61,13 @@ REFS = "/raven/u/uli/luna-reference-solutions"
 LAD_RUNS = f"{VOR_RUNS}/build-1dtests/runs"
 LADDER_JSON = f"{VOR_RUNS}/build-1dtests/report/ladder_1d.json"
 CODES_ROWS = "/ptmp/uli/luna-cpp-codes-suite/runs/1d/rows"
+GIZMO_EQ_ROWS = "/ptmp/uli/luna-cpp-paper/gizmo_1d_eqmass/rows"
 VORTEX_LOGS = f"{VOR_RUNS}/build-1ddiag/logs"
 VORTEX_ONEPASS = os.path.join(REPO, "docs", "data", "vortex_3d_onepass_33640877.txt")
 KH_TABLE = f"{VOR_RUNS}/build-2d/runs/kh_table.md"
 KH_FIELDS = f"{VOR_RUNS}/build-2d/runs"
+KH_SUITE_SERIES = "/ptmp/uli/luna-cpp-codes-suite/runs/2d/series"
+KH_LCPP_SERIES = "/ptmp/uli/luna-cpp-codes-suite/runs/lcpp/kh"
 DIMS_LOGS = f"{VOR_RUNS}/build-roofline/logs"
 SCAN_1GPU = os.path.join(REPO, "docs", "data", "scan_1gpu_33661851.csv")
 
@@ -61,11 +78,13 @@ SEDOV_LUNA_256 = "/ptmp/uli/voronoi-cpp-builds/build-limiters/sedov/luna/luna1_2
 
 # LUNA tab palette
 C_BLUE = "#1f77b4"    # LUNA
-C_ORANGE = "#ff7f0e"  # luna-cpp static / 2-pass
+C_ORANGE = "#ff7f0e"  # LUNA++ static / 2-pass
 C_RED = "#d62728"     # AREPO / fixed-grid
-C_GREEN = "#2ca02c"   # luna-cpp moving / 1-pass ALE
+C_GREEN = "#2ca02c"   # LUNA++ moving / 1-pass ALE
 C_PURPLE = "#9467bd"  # GIZMO MFM
 C_BROWN = "#8c564b"   # GIZMO MFV
+C_CYAN = "#17becf"    # OpenGadget-3 (WC4 SPH)
+C_PINK = "#e377c2"    # AthenaK
 C_GRAY = "0.35"
 
 KPC, MSUN, YEAR, PC, MP = 3.08568e21, 1.98892e33, 3.15576e7, 3.08568e18, 1.67262e-24
@@ -75,12 +94,13 @@ UNIT_P = 1e10 * MSUN / (KPC * (KPC / 1e5) ** 2)
 BOX_SEDOV = 0.05  # kpc
 
 
-def save_both(fig, slug):
+def save_both(fig, slug, tight=False):
     os.makedirs(OUT, exist_ok=True)
     pdf = os.path.join(OUT, f"{slug}.pdf")
     png = os.path.join(OUT, f"{slug}.png")
-    fig.savefig(pdf)
-    fig.savefig(png, dpi=200)
+    kw = {"bbox_inches": "tight"} if tight else {}
+    fig.savefig(pdf, **kw)
+    fig.savefig(png, dpi=200, **kw)
     plt.close(fig)
     print(f"wrote {pdf} and {png}")
 
@@ -111,11 +131,11 @@ def reference_file(rel):
 
 
 def fig1_multicode_shocks():
-    """Fig. 1: 3x3 classical 1D shock gallery (Sod N=512, Shu–Osher N=1024, Woodward–Colella N=2048)
-    comparing luna-cpp moving & static against LUNA, AREPO, GIZMO MFM, and exact / AthenaK PPMX."""
+    """Fig. 1: 3x3 classical 1D shock gallery (Sod 512, Shu–Osher 1024, Woodward–Colella 2048)
+    comparing LUNA++ moving & static against LUNA, AREPO, kernel-equilibrated GIZMO MFM, GIZMO MFV,
+    OpenGadget-3 (WC4 SPH), and Exact / AthenaK PPMX."""
     apply_style()
-    fig, axes = plt.subplots(3, 3, figsize=(FIGSIZE[0] * 3, FIGSIZE[1] * 2.65))
-    fig.subplots_adjust(wspace=0.24, hspace=0.24)
+    fig, axes = plt.subplots(3, 3, figsize=(FIGSIZE[0] * 3, FIGSIZE[1] * 2.67), layout="constrained")
 
     rows_cfg = [
         ("toro-1", 512, (0.0, 1.0), "arepo-wide", "exact", "(a)", "(b)", "(c)"),
@@ -127,7 +147,6 @@ def fig1_multicode_shocks():
         ax_rho, ax_u, ax_p = axes[r_idx, 0], axes[r_idx, 1], axes[r_idx, 2]
         row_axes = [ax_rho, ax_u, ax_p]
 
-        # Reference curve (Exact Riemann for Sod; LUNA high-res + AthenaK PPMX 16384 for SO & WC)
         if ref_kind == "exact":
             e = np.linspace(xlim[0], xlim[1], 8001)
             xe = 0.5 * (e[:-1] + e[1:])
@@ -138,20 +157,30 @@ def fig1_multicode_shocks():
             lr = reference_file(f"luna/{ref_kind}/{ref_kind}_mc.npz")
             box = pr1d.problem(prob)["box"]
             xr = box[0] + (np.arange(lr["rho"].size) + 0.5) * (box[1] - box[0]) / lr["rho"].size
-            ak_file = "athenak/shu_osher/so_ppmx_rk4_16384.npz" if ref_kind == "shu_osher" else "athenak/woodward_colella/a9_ppmx_rk4_16384.npz"
+            ak_file = ("athenak/shu_osher/so_ppmx_rk4_16384.npz"
+                       if ref_kind == "shu_osher"
+                       else "athenak/woodward_colella/a9_ppmx_rk4_16384.npz")
             ak_rho = reference_file(ak_file)["ref_rho"]
             xak = box[0] + (np.arange(ak_rho.size) + 0.5) * (box[1] - box[0]) / ak_rho.size
             ax_rho.plot(xak, ak_rho, color="0.15", lw=2.0, ls="-", label="Exact / AthenaK", zorder=1.5)
             ax_u.plot(xr, lr["u"], color="0.15", lw=2.0, ls="-", zorder=1.5)
             ax_p.plot(xr, lr["p"], color="0.15", lw=2.0, ls="-", zorder=1.5)
 
-        curves = [
-            (CODES_ROWS, "gizmo-mfm-gku", "GIZMO MFM", C_PURPLE, ":", 1.35, 2.0),
-            (CODES_ROWS, arepo_ser, "AREPO", C_RED, "-.", 1.5, 2.3),
+        curves = []
+        if os.path.isfile(f"{GIZMO_EQ_ROWS}/opengadget3-wc4_{prob}_{n}.npy"):
+            curves.append((GIZMO_EQ_ROWS, "opengadget3-wc4", "OpenGadget-3", C_CYAN, ":", 1.5, 1.9))
+        if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfv-eq_{prob}_{n}.npy"):
+            curves.append((GIZMO_EQ_ROWS, "gizmo-mfv-eq", "GIZMO MFV", C_BROWN, "--", 1.45, 2.0))
+        giz_mfm_root = GIZMO_EQ_ROWS if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfm-eq_{prob}_{n}.npy") else CODES_ROWS
+        giz_mfm_ser = "gizmo-mfm-eq" if giz_mfm_root == GIZMO_EQ_ROWS else "gizmo-mfm-gku"
+        curves.extend([
+            (giz_mfm_root, giz_mfm_ser, "GIZMO MFM", C_PURPLE, ":", 1.65, 2.15),
+            (CODES_ROWS, arepo_ser, "AREPO", C_RED, "-.", 1.55, 2.3),
             (LAD_RUNS, "luna-mc", "LUNA", C_BLUE, "-", 1.65, 2.5),
-            (LAD_RUNS, "static", "luna-cpp static", C_ORANGE, "--", 1.65, 2.7),
-            (LAD_RUNS, "moving", "luna-cpp moving", C_GREEN, "-", 1.9, 3.0),
-        ]
+            (LAD_RUNS, "static", "LUNA++ static", C_ORANGE, "--", 1.65, 2.7),
+            (LAD_RUNS, "moving", "LUNA++ moving", C_GREEN, "-", 1.95, 3.0),
+        ])
+
         for root, ser, lbl, col, ls, lw, zo in curves:
             x, rho, u, P = load_1d_run(root, ser, prob, n)
             m = (x >= xlim[0] - 0.02) & (x <= xlim[1] + 0.02)
@@ -165,143 +194,175 @@ def fig1_multicode_shocks():
             ax.set_xlim(*xlim)
             ax.set_xlabel(r"Position $x$")
             decorate(ax)
-            tx = 0.96 if (r_idx == 0 and ax is ax_rho) else (0.72 if (r_idx == 0 and ax is ax_u) else 0.04)
-            ty = 0.14 if (r_idx == 0 and ax is ax_u) else 0.94
-            va = "bottom" if ty < 0.5 else "top"
+            tx = 0.96 if (r_idx == 0 and ax in (ax_rho, ax_u, ax_p)) else 0.04
             ha = "right" if tx > 0.8 else "left"
-            tag(ax, t_lbl, x=tx, y=ty, ha=ha, va=va)
+            tag(ax, t_lbl, x=tx, y=0.94, ha=ha, va="top")
 
-    # Split concise 3-item legends across panels (a) and (b) in empty regions so zero curves collide
-    h_all, l_all = axes[0, 0].get_legend_handles_labels()
-    # Order: Exact/AthenaK (0), GIZMO MFM (1), AREPO (2), LUNA (3), static (4), moving (5)
-    legend(axes[0, 0], handles=[h_all[5], h_all[4], h_all[3]], labels=[l_all[5], l_all[4], l_all[3]],
-           loc="lower left", fontsize=11)
-    legend(axes[0, 1], handles=[h_all[2], h_all[1], h_all[0]], labels=[l_all[2], l_all[1], l_all[0]],
-           loc="upper left", fontsize=11)
+    # Clean non-overlapping 3-item legends split across row 0 (Sod) open whitespace
+    by_lbl = dict(zip(*axes[0, 0].get_legend_handles_labels()[::-1]))
+    h_by = {l: h for h, l in zip(*axes[0, 0].get_legend_handles_labels())}
+    g1 = [k for k in ("LUNA++ moving", "LUNA++ static", "LUNA") if k in h_by]
+    g2 = [k for k in ("AREPO", "GIZMO MFM", "GIZMO MFV") if k in h_by]
+    g3 = [k for k in ("OpenGadget-3", "Exact / AthenaK") if k in h_by]
+    legend(axes[0, 0], handles=[h_by[k] for k in g1], labels=g1, loc="lower left", fontsize=10.8)
+    legend(axes[0, 1], handles=[h_by[k] for k in g2], labels=g2, loc="upper left", fontsize=10.8)
+    legend(axes[0, 2], handles=[h_by[k] for k in g3], labels=g3, loc="lower left", fontsize=10.8)
 
     save_both(fig, "fig1_multicode_shocks")
 
 
 def fig2_titarev_toro_leblanc():
-    """Fig. 2: 2x2 extreme moving-mesh advantage on Titarev–Toro (shock-entropy wave train)
-    and LeBlanc (10^9 pressure ratio shock tube)."""
+    """Fig. 2: 1x4 single-row page-wide Lagrangian moving-mesh advantage in 1D:
+    (a) post-shock high-frequency entropy wave train in Titarev–Toro (2048) against AthenaK PPMX & LUNA (65536);
+    (b) Titarev–Toro L1(rho) convergence across codes (512, 1024, 2048, 4096, 8192, 16384);
+    (c) full LeBlanc shock tube (10^9 thermal-energy ratio, 1024);
+    (d) zoom around the LeBlanc contact and shock front — with ALL codes' legend ONLY in panel (d)!"""
     apply_style()
-    fig, axes = plt.subplots(2, 2, figsize=(FIGSIZE[0] * 2, FIGSIZE[1] * 2))
-    fig.subplots_adjust(wspace=0.25, hspace=0.26)
+    fig, (ax_tt, ax_ttc, ax_lbf, ax_lbz) = plt.subplots(1, 4, figsize=(24.0, 5.1), layout="constrained")
 
-    # --- Top row: Titarev–Toro (N = 2048) post-shock wave train + L1(rho) convergence ---
-    ax_tt, ax_ttc = axes[0, 0], axes[0, 1]
-    ak_tt = reference_file("athenak/titarev_toro/tt_ppmx_rk4_65536.npz")["ref_rho"]
-    x_ak = -5.0 + (np.arange(ak_tt.size) + 0.5) * 10.0 / ak_tt.size
+    # --- (a) Titarev–Toro post-shock wave train (2048 vs converged 65536 reference) ---
     w_tt = (-2.2, 0.2)
-    m_ak = (x_ak >= w_tt[0]) & (x_ak <= w_tt[1])
-    ax_tt.plot(x_ak[m_ak], ak_tt[m_ak], color="0.20", lw=1.9, ls="-", label="AthenaK PPMX", zorder=1.5)
+    ak_tt = reference_file("athenak/titarev_toro/tt_ppmx_rk4_65536.npz")["ref_rho"]
+    x_ak_tt = -5.0 + (np.arange(ak_tt.size) + 0.5) * 10.0 / ak_tt.size
+    m_ak = (x_ak_tt >= w_tt[0] - 0.05) & (x_ak_tt <= w_tt[1] + 0.05)
+    ax_tt.plot(x_ak_tt[m_ak], ak_tt[m_ak], color="0.15", lw=2.0, ls="-", zorder=1.6)
 
-    for root, ser, lbl, col, ls, lw, zo in [
-        (LAD_RUNS, "luna-mc", "LUNA", C_BLUE, "-", 1.5, 2.2),
-        (LAD_RUNS, "static", "luna-cpp static", C_ORANGE, "--", 1.5, 2.4),
-        (CODES_ROWS, "arepo-wide", "AREPO", C_RED, "-.", 1.5, 2.6),
-        (LAD_RUNS, "moving", "luna-cpp moving", C_GREEN, "-", 1.9, 3.0),
-    ]:
-        x, rho, *_ = load_1d_run(root, ser, "titarev-toro", 2048)
+    tt_curves = [
+        (LAD_RUNS, "luna-mc", 65536, C_BLUE, ":", 1.65, 1.8),
+    ]
+    if os.path.isfile(f"{GIZMO_EQ_ROWS}/opengadget3-wc4_titarev-toro_2048.npy"):
+        tt_curves.append((GIZMO_EQ_ROWS, "opengadget3-wc4", 2048, C_CYAN, ":", 1.45, 1.9))
+    if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfv-eq_titarev-toro_2048.npy"):
+        tt_curves.append((GIZMO_EQ_ROWS, "gizmo-mfv-eq", 2048, C_BROWN, "--", 1.45, 2.0))
+    giz_tt_root = GIZMO_EQ_ROWS if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfm-eq_titarev-toro_2048.npy") else CODES_ROWS
+    giz_tt_ser = "gizmo-mfm-eq" if giz_tt_root == GIZMO_EQ_ROWS else "gizmo-mfm-gku"
+    tt_curves.extend([
+        (giz_tt_root, giz_tt_ser, 2048, C_PURPLE, ":", 1.6, 2.2),
+        (CODES_ROWS, "arepo-wide", 2048, C_RED, "-.", 1.55, 2.4),
+        (LAD_RUNS, "static", 2048, C_ORANGE, "--", 1.85, 2.7),
+        (LAD_RUNS, "moving", 2048, C_GREEN, "-", 1.95, 3.0),
+    ])
+    for root, ser, n_tt, col, ls, lw, zo in tt_curves:
+        x, rho, *_ = load_1d_run(root, ser, "titarev-toro", n_tt)
         m = (x >= w_tt[0] - 0.05) & (x <= w_tt[1] + 0.05)
-        ax_tt.plot(x[m], rho[m], color=col, ls=ls, lw=lw, label=lbl, zorder=zo)
+        ax_tt.plot(x[m], rho[m], color=col, ls=ls, lw=lw, zorder=zo)
 
     ax_tt.set_xlim(*w_tt)
-    ax_tt.set_ylim(1.12, 1.82)
+    ax_tt.set_ylim(1.16, 1.74)
     ax_tt.set_xlabel(r"Position $x$")
     ax_tt.set_ylabel(r"Density $\rho$")
     decorate(ax_tt)
-    tag(ax_tt, "(a)", x=0.035, y=0.94)
-    h_tt, l_tt = ax_tt.get_legend_handles_labels()
-    # Split 5 items into 3 in (a) [moving, static, LUNA] and 3 in (b) [AthenaK PPMX, AREPO, GIZMO MFM]
-    legend(ax_tt, handles=[h_tt[4], h_tt[2], h_tt[1]], labels=[l_tt[4], l_tt[2], l_tt[1]],
-           loc="lower left", fontsize=11, ncol=2, columnspacing=0.9)
+    tag(ax_tt, "(a)", x=0.04, y=0.94)
 
-    # Panel (b): Titarev–Toro L1(rho) vs N across codes
+    # --- (b) Titarev–Toro L1(rho) vs power-of-two N (512..16384) ---
     suite_json = json.load(open("/ptmp/uli/luna-cpp-codes-suite/runs/score/1d/suite1d.json"))
     by_ser = defaultdict(list)
     for r in suite_json:
         if r["problem"] == "titarev-toro" and r.get("reached", 1) and r["L1"][0] is not None:
             by_ser[r["series"]].append((int(r["N"]), float(r["L1"][0])))
+
+    refs_1d = lad.references("/raven/u/uli/voronoi-cpp/build-1d/runs/refs")
+    for eq_ser, base_ser in [("gizmo-mfm-eq", "gizmo-mfm-gku"),
+                             ("gizmo-mfv-eq", "gizmo-mfv-gku"),
+                             ("opengadget3-wc4", None)]:
+        pts_d = dict(by_ser[base_ser]) if base_ser else {}
+        for n_eq in (512, 1024, 2048, 4096, 8192):
+            if os.path.isfile(f"{GIZMO_EQ_ROWS}/{eq_ser}_titarev-toro_{n_eq}.npy"):
+                sc = lad.measure(GIZMO_EQ_ROWS, eq_ser, "titarev-toro", n_eq, refs_1d)
+                if sc and sc["L1"][0] is not None:
+                    pts_d[n_eq] = float(sc["L1"][0])
+        by_ser[eq_ser + "-merged"] = sorted(pts_d.items())
+
     lad_res = lad.orders(json.load(open(LADDER_JSON)))
-    for ser, lbl, col, ls, mk in [
-        ("luna-mc", "LUNA", C_BLUE, "-", "o"),
-        ("static", "luna-cpp static", C_ORANGE, "--", "s"),
-        ("moving", "luna-cpp moving", C_GREEN, "-", "^"),
+    for ser, col, ls, mk in [
+        ("luna-mc", C_BLUE, "-", "o"),
+        ("static", C_ORANGE, "--", "s"),
+        ("moving", C_GREEN, "-", "^"),
     ]:
         o = lad_res[("titarev-toro", ser, 0)]
         keep = [i for i, n_i in enumerate(o["N"]) if 512 <= n_i <= 16384]
+        mfc = "none" if ser == "static" else col
         ax_ttc.loglog([o["N"][i] for i in keep], [o["L1"][i] for i in keep],
-                      color=col, ls=ls, marker=mk, ms=6, lw=1.9, label=lbl)
-    for ser, lbl, col, ls, mk in [
-        ("arepo-wide", "AREPO", C_RED, "-.", "D"),
-        ("gizmo-mfm-gku", "GIZMO MFM", C_PURPLE, ":", "v"),
+                      color=col, ls=ls, marker=mk, ms=5.8, lw=1.9, markerfacecolor=mfc)
+    for ser, col, ls, mk in [
+        ("arepo-wide", C_RED, "-.", "D"),
+        ("gizmo-mfm-eq-merged", C_PURPLE, ":", "v"),
+        ("gizmo-mfv-eq-merged", C_BROWN, "--", "P"),
+        ("opengadget3-wc4-merged", C_CYAN, ":", "X"),
     ]:
         pts = sorted(p for p in by_ser[ser] if 512 <= p[0] <= 16384)
         if pts:
             ax_ttc.loglog([p[0] for p in pts], [p[1] for p in pts],
-                          color=col, ls=ls, marker=mk, ms=5.8, lw=1.7, label=lbl)
+                          color=col, ls=ls, marker=mk, ms=5.5, lw=1.65)
 
     ax_ttc.set_xscale("log", base=2)
-    ax_ttc.set_xticks([512, 1024, 2048, 4096, 8192, 16384])
-    ax_ttc.set_xticklabels(["512", "1024", "2048", "4096", "8192", "16384"])
+    ticks_tt = [512, 1024, 2048, 4096, 8192, 16384]
+    ax_ttc.set_xticks(ticks_tt)
+    ax_ttc.set_xticklabels([str(t) for t in ticks_tt])
     ax_ttc.minorticks_off()
-    ax_ttc.set_ylim(4e-3, 5e-1)
+    ax_ttc.set_ylim(3.5e-3, 7.5e-1)
     ax_ttc.set_xlabel(r"Cells $N$")
     ax_ttc.set_ylabel(r"Density error $L_1(\rho)$")
     decorate(ax_ttc)
     ax_ttc.minorticks_off()
     tag(ax_ttc, "(b)", x=0.95, y=0.94, ha="right")
-    h_ttc, l_ttc = ax_ttc.get_legend_handles_labels()
-    legend(ax_ttc, handles=[h_tt[0], h_ttc[3], h_ttc[4]], labels=[l_tt[0], l_ttc[3], l_ttc[4]],
-           loc="lower left", fontsize=11)
 
-    # --- Bottom row: LeBlanc shock tube (10^9 energy jump) at N = 1024 ---
-    ax_lb, ax_lbz = axes[1, 0], axes[1, 1]
+    # --- (c) Full LeBlanc shock tube (1024) & (d) Zoom around contact and shock front [0.45, 0.88] ---
     e_lb = np.linspace(0.0, 1.0, 16001)
     x_lbe = 0.5 * (e_lb[:-1] + e_lb[1:])
     rho_lbe = pr1d.exact("leblanc", e_lb[:-1], e_lb[1:])[0]
+    ax_lbf.semilogy(x_lbe, rho_lbe, color="0.15", lw=2.0, ls="-")
 
-    ax_lb.semilogy(x_lbe, rho_lbe, color="0.15", lw=2.0, ls="-", label="Exact")
-    w_lbz = (0.56, 0.80)
-    m_ez = (x_lbe >= w_lbz[0]) & (x_lbe <= w_lbz[1])
-    ax_lbz.semilogy(x_lbe[m_ez], rho_lbe[m_ez], color="0.15", lw=2.0, ls="-", label="Exact")
+    w_lb = (0.45, 0.88)
+    m_ez = (x_lbe >= w_lb[0]) & (x_lbe <= w_lb[1])
+    ax_lbz.semilogy(x_lbe[m_ez], rho_lbe[m_ez], color="0.15", lw=2.0, ls="-", label="Exact / AthenaK")
 
-    for root, ser, lbl, col, ls, lw, mk in [
+    lb_curves = []
+    if os.path.isfile(f"{GIZMO_EQ_ROWS}/opengadget3-wc4_leblanc_1024.npy"):
+        lb_curves.append((GIZMO_EQ_ROWS, "opengadget3-wc4", "OpenGadget-3", C_CYAN, ":", 1.5, "X"))
+    if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfv-eq_leblanc_1024.npy"):
+        lb_curves.append((GIZMO_EQ_ROWS, "gizmo-mfv-eq", "GIZMO MFV", C_BROWN, "--", 1.5, "P"))
+    if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfm-eq_leblanc_1024.npy"):
+        lb_curves.append((GIZMO_EQ_ROWS, "gizmo-mfm-eq", "GIZMO MFM", C_PURPLE, ":", 1.65, "v"))
+    lb_curves.extend([
+        (CODES_ROWS, "arepo-x", "AREPO", C_RED, "-.", 1.6, "D"),
         (LAD_RUNS, "luna-mc", "LUNA", C_BLUE, "-", 1.65, "o"),
-        (LAD_RUNS, "static", "luna-cpp static", C_ORANGE, "--", 1.65, "s"),
-        (CODES_ROWS, "arepo-x-wide", "AREPO", C_RED, "-.", 1.6, "D"),
-        (CODES_ROWS, "gizmo-mfm-gku", "GIZMO MFM", C_PURPLE, ":", 1.5, "v"),
-        (LAD_RUNS, "moving", "luna-cpp moving", C_GREEN, "-", 2.0, "^"),
-    ]:
+        (LAD_RUNS, "static", "LUNA++ static", C_ORANGE, "--", 1.65, "s"),
+        (LAD_RUNS, "moving", "LUNA++ moving", C_GREEN, "-", 2.0, "^"),
+    ])
+
+    for root, ser, lbl, col, ls, lw, mk in lb_curves:
         x, rho, *_ = load_1d_run(root, ser, "leblanc", 1024)
-        ax_lb.semilogy(x, rho, color=col, ls=ls, lw=lw, label=lbl)
-        mz = (x >= w_lbz[0]) & (x <= w_lbz[1])
-        step_mk = max(1, int(mz.sum()) // 18)
-        ax_lbz.semilogy(x[mz], rho[mz], color=col, ls=ls, lw=lw, marker=mk, ms=4.8,
-                        markevery=step_mk, label=lbl)
+        m_full = (x >= 0.0) & (x <= 1.0)
+        ax_lbf.semilogy(x[m_full], rho[m_full], color=col, ls=ls, lw=lw)
 
-    ax_lb.set_xlim(0.0, 1.0)
-    ax_lb.set_ylim(5e-4, 3.0)
-    ax_lb.set_xlabel(r"Position $x$")
-    ax_lb.set_ylabel(r"Density $\rho$")
-    decorate(ax_lb)
-    tag(ax_lb, "(c)", x=0.95, y=0.94, ha="right")
-    h_lb, l_lb = ax_lb.get_legend_handles_labels()
-    # Order: Exact (0), LUNA (1), static (2), AREPO (3), GIZMO MFM (4), moving (5)
-    legend(ax_lb, handles=[h_lb[5], h_lb[2], h_lb[1]], labels=[l_lb[5], l_lb[2], l_lb[1]],
-           loc="lower left", fontsize=11)
+        mz = (x >= w_lb[0] - 0.01) & (x <= w_lb[1] + 0.01)
+        step_mk = max(1, int(mz.sum()) // 16)
+        mfc = "none" if ser == "static" else col
+        ax_lbz.semilogy(x[mz], rho[mz], color=col, ls=ls, lw=lw, marker=mk, ms=4.5,
+                        markerfacecolor=mfc, markevery=step_mk, label=lbl)
 
-    ax_lbz.set_xlim(*w_lbz)
-    ax_lbz.set_ylim(7e-4, 0.25)
+    ax_lbf.set_xlim(0.0, 1.0)
+    ax_lbf.set_ylim(5e-4, 2.0)
+    ax_lbf.set_xlabel(r"Position $x$")
+    ax_lbf.set_ylabel(r"Density $\rho$")
+    decorate(ax_lbf)
+    tag(ax_lbf, "(c)", x=0.04, y=0.08, va="bottom")
+
+    ax_lbz.set_xlim(*w_lb)
+    ax_lbz.set_ylim(5e-4, 0.45)
     ax_lbz.set_xlabel(r"Position $x$")
     ax_lbz.set_ylabel(r"Density $\rho$")
     decorate(ax_lbz)
-    tag(ax_lbz, "(d)", x=0.04, y=0.10, va="bottom")
-    h_lbz, l_lbz = ax_lbz.get_legend_handles_labels()
-    legend(ax_lbz, handles=[h_lbz[0], h_lbz[3], h_lbz[4]], labels=[l_lbz[0], l_lbz[3], l_lbz[4]],
-           loc="upper right", fontsize=11)
+    tag(ax_lbz, "(d)", x=0.04, y=0.08, va="bottom")
+
+    # Ulli rule: "here only write all the codes legend in the bottom right panel" (panel d!)
+    h_d, l_d = ax_lbz.get_legend_handles_labels()
+    h_map = dict(zip(l_d, h_d))
+    order_d = [k for k in ("LUNA++ moving", "LUNA++ static", "LUNA", "AREPO",
+                           "GIZMO MFM", "GIZMO MFV", "OpenGadget-3", "Exact / AthenaK") if k in h_map]
+    legend(ax_lbz, handles=[h_map[k] for k in order_d], labels=order_d,
+           loc="upper right", fontsize=9.6, ncol=1, handlelength=1.6, labelspacing=0.25)
 
     save_both(fig, "fig2_titarev_toro_leblanc")
 
@@ -331,18 +392,16 @@ def load_vortex_rows():
 
 def fig3_moving_convergence():
     """Fig. 3: 1x2 second-order moving-mesh convergence:
-    (a) 1D smooth simple wave & acoustic wave L1(rho) vs N;
-    (b) 3D nonlinear Yee isentropic vortex L1(rho) vs n_x comparing 1-pass ALE vs 2-pass Heun vs removed 1-flux."""
+    (a) 1D smooth simple wave L1(rho) vs Cells N (256..16384);
+    (b) 3D nonlinear Yee isentropic vortex L1(rho) vs Cells N^3 (32^3..256^3)."""
     apply_style()
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(FIGSIZE[0] * 2, FIGSIZE[1]))
-    fig.subplots_adjust(wspace=0.25)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(FIGSIZE[0] * 2, FIGSIZE[1]), layout="constrained")
 
-    # --- (a) 1D smooth nonlinear simple-wave convergence ---
     lad_res = lad.orders(json.load(open(LADDER_JSON)))
     for ser, lbl, col, ls, mk, mfc in [
         ("luna-mc", "LUNA", C_BLUE, "-", "o", C_BLUE),
-        ("static", "luna-cpp static", C_ORANGE, "--", "s", "none"),
-        ("moving", "luna-cpp moving", C_GREEN, "-", "^", C_GREEN),
+        ("static", "LUNA++ static", C_ORANGE, "--", "s", "none"),
+        ("moving", "LUNA++ moving", C_GREEN, "-", "^", C_GREEN),
     ]:
         o = lad_res[("simple-wave", ser, 0)]
         keep = [i for i, n_i in enumerate(o["N"]) if 256 <= n_i <= 16384]
@@ -365,7 +424,6 @@ def fig3_moving_convergence():
     tag(ax1, "(a)", x=0.04, y=0.10, va="bottom")
     legend(ax1, loc="upper right", fontsize=11.5)
 
-    # --- (b) 3D Yee isentropic vortex: 1-pass midpoint ALE vs 2-pass Heun vs 1-flux ---
     vr = load_vortex_rows()
     nx = np.array([32, 64, 128, 256], int)
     d_luna = reference_file("luna/yee_vortex/yee_vortex_convergence.npz")
@@ -375,13 +433,13 @@ def fig3_moving_convergence():
                color=C_BLUE, ls="-", marker="o", ms=6.2, lw=2.0, label="LUNA")
 
     ax2.loglog(nx, [vr["sta", int(n)][0] for n in nx],
-               color=C_ORANGE, ls="--", marker="s", ms=6.2, lw=1.9, markerfacecolor="none", label="static Voronoi")
+               color=C_ORANGE, ls="--", marker="s", ms=6.2, lw=1.9, markerfacecolor="none", label="LUNA++ static")
     ax2.loglog(nx, [vr["mov", int(n)][0] for n in nx],
-               color=C_RED, ls="-.", marker="v", ms=6.0, lw=1.8, label="1-flux naive")
+               color=C_RED, ls="-.", marker="v", ms=6.0, lw=1.8, label="LUNA++ 1-flux naive")
     ax2.loglog(nx, [vr["tp", int(n)][0] for n in nx],
-               color=C_GREEN, ls="-", marker="D", ms=6.2, lw=2.0, label="2-pass Heun")
+               color=C_GREEN, ls="-", marker="D", ms=6.2, lw=2.0, label="LUNA++ 2-pass Heun")
     ax2.loglog(nx, [vr["onep", int(n)][0] for n in nx],
-               color="#111111", ls=":", marker="^", ms=6.8, lw=2.1, markerfacecolor="none", mew=1.8, label="1-pass ALE")
+               color="#111111", ls=":", marker="^", ms=6.8, lw=2.1, markerfacecolor="none", mew=1.8, label="LUNA++ 1-pass ALE")
 
     nx_ref = np.array([32.0, 256.0])
     ax2.loglog(nx_ref, 5.2e-3 * (nx_ref / 32.0) ** -2, color=C_GRAY, ls=":", lw=1.5)
@@ -393,15 +451,14 @@ def fig3_moving_convergence():
     ax2.minorticks_off()
     ax2.set_xlim(27, 300)
     ax2.set_ylim(5e-6, 3.0e-2)
-    ax2.set_xlabel(r"Grid size $n_x^3$")
+    ax2.set_xlabel(r"Cells $N^3$")
     ax2.set_ylabel(r"Density error $L_1(\rho)$")
     decorate(ax2)
     ax2.minorticks_off()
     tag(ax2, "(b)", x=0.04, y=0.08, va="bottom")
     h2, l2_lbl = ax2.get_legend_handles_labels()
-    # Show the 4 new curves in (b) [1-pass ALE, 2-pass Heun, 1-flux naive, slope -1]; LUNA & static & slope -2 are in (a)
-    legend(ax2, handles=[h2[4], h2[3], h2[2], h2[5]], labels=[l2_lbl[4], l2_lbl[3], l2_lbl[2], l2_lbl[5]],
-           loc="upper right", fontsize=11.5)
+    legend(ax2, handles=[h2[4], h2[3], h2[2], h2[1]], labels=[l2_lbl[4], l2_lbl[3], l2_lbl[2], l2_lbl[1]],
+           loc="upper right", fontsize=11.0)
 
     save_both(fig, "fig3_moving_convergence_1pass_2pass")
 
@@ -423,42 +480,37 @@ def kh_reconstruct(kind, t_str, n, m=1024):
     return (rows[near, 5] + (grad[near] * d).sum(1)).reshape(m, m)
 
 
-def parse_kh_table():
-    runs = {}
-    part = 0
-    for line in open(KH_TABLE):
-        if line.startswith("L1 at t = 1.5"):
-            break
-        cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        if not line.startswith("|") or cells[0] in ("series", "---"):
-            continue
-        if part == 0:
-            runs.setdefault(cells[0], []).append((float(cells[1]), float(cells[3]), float(cells[5])))
-    return {k: np.array(v) for k, v in runs.items()}
-
-
 def fig4_kh_growth():
-    """Fig. 4: 1x3 2D moving-Voronoi Kelvin–Helmholtz instability (McNally et al. 2012):
-    (a) 2048^2 moving-Voronoi density roll-up at t = 2.5;
-    (b) zoomed billow at t = 1.5 showing sharp contact;
-    (c) mode-amplitude growth error max |e| vs McNally et al. (2012) reference curve."""
+    """Fig. 4: 1x3 2D moving-Voronoi Kelvin–Helmholtz instability (McNally et al. 2012)
+    with dedicated colorbar column and set_box_aspect(1.0) so all 3 panels have identical box size:
+    (a) 2048^2 LUNA++ moving-Voronoi density roll-up at t = 2.5;
+    (b) zoomed billow at t = 1.5 showing sharp contact and Voronoi cell edges;
+    (c) KH mode-amplitude growth curve M(t) across codes at 512^2 (LUNA++ moving & static, LUNA, AREPO,
+        GIZMO MFM, GIZMO MFV, AthenaK PPMX, and Pencil 4096^2 reference)."""
     apply_style()
-    fig = plt.figure(figsize=(FIGSIZE[0] * 3, FIGSIZE[1]), layout="constrained")
-    gs = fig.add_gridspec(1, 3, width_ratios=[1.0, 1.0, 1.08])
+    fig = plt.figure(figsize=(20.4, 5.4))
+    gs = fig.add_gridspec(1, 6, width_ratios=[1.0, 0.14, 1.0, 0.045, 0.30, 1.0], wspace=0.14)
     ax0 = fig.add_subplot(gs[0, 0])
-    ax1 = fig.add_subplot(gs[0, 1])
-    ax2 = fig.add_subplot(gs[0, 2])
+    sp01 = fig.add_subplot(gs[0, 1])
+    sp01.axis("off")
+    ax1 = fig.add_subplot(gs[0, 2])
+    cax = fig.add_subplot(gs[0, 3])
+    ax_sp = fig.add_subplot(gs[0, 4])
+    ax_sp.axis("off")
+    ax2 = fig.add_subplot(gs[0, 5])
+
+    for ax in (ax0, ax1, ax2):
+        ax.set_box_aspect(1.0)
 
     rho_full = kh_reconstruct("moving", "2.5", 2048, m=1024)
-    im0 = ax0.imshow(rho_full.T, origin="lower", extent=(0, 1, 0, 1), cmap="magma",
-                     vmin=0.9, vmax=2.1, aspect="equal")
+    ax0.imshow(rho_full.T, origin="lower", extent=(0, 1, 0, 1), cmap="magma",
+               vmin=0.9, vmax=2.1, aspect="auto")
     ax0.set_xlabel(r"Position $x$")
     ax0.set_ylabel(r"Position $y$")
     decorate(ax0)
     ax0.grid(False)
     tag(ax0, "(a)", x=0.04, y=0.94, color="white")
 
-    # Zoomed billow at t = 1.5 with Voronoi mesh edges from 1024^2 run
     win_x, win_y = (0.27, 0.57), (0.11, 0.41)
     rows1024 = np.fromfile(f"{KH_FIELDS}/field_moving_t1.5_1024.bin").reshape(-1, 7)
     grad1024 = np.fromfile(f"{KH_FIELDS}/field_moving_t1.5_1024.grad.bin").reshape(-1, 2)
@@ -471,10 +523,8 @@ def fig4_kh_growth():
     d = (pix - rows1024[near, 2:4] + 0.5) % 1.0 - 0.5
     rho_zoom = (rows1024[near, 5] + (grad1024[near] * d).sum(1)).reshape(m_z, m_z)
     im1 = ax1.imshow(rho_zoom.T, origin="lower", extent=(*win_x, *win_y), cmap="magma",
-                     vmin=0.9, vmax=2.1, aspect="equal")
+                     vmin=0.9, vmax=2.1, aspect="auto")
 
-    # Subtle Voronoi wireframe inside a smaller sub-window or directly at 256^2/512^2 if available;
-    # at 1024^2 in a 0.30x0.30 window (~90,000 cells) edges are ~2 px, so fade gently
     pts = rows1024[:, :2] % 1.0
     pad = 0.02
     keep = ((pts[:, 0] > win_x[0] - pad) & (pts[:, 0] < win_x[1] + pad)
@@ -494,35 +544,58 @@ def fig4_kh_growth():
     ax1.grid(False)
     tag(ax1, "(b)", x=0.04, y=0.94, color="k")
 
-    cb = fig.colorbar(im1, ax=ax1, fraction=0.046, pad=0.02)
+    # Panel (c): McNally et al. (2012) KH mode-amplitude growth M(t) across codes (512^2 + Pencil 4096^2 reference)
+    t_ref, m_ref, _ = np.loadtxt(f"{REFS}/pencil/mcnally_kh/mcnally2012_fig4_Mref.txt", unpack=True)
+    ax2.semilogy(t_ref, m_ref, color="0.15", lw=2.2, ls="-", label=r"Pencil ($4096^2$)", zorder=1.6)
+
+    with np.load(f"{REFS}/athenak/mcnally_kh/a5_ppmx_rk4_4096.npz") as zak:
+        ax2.semilogy(zak["N512_t"], zak["N512_M"], color=C_PINK, lw=1.7, ls="-", label=r"AthenaK ($512^2$)", zorder=2.1)
+
+    with np.load(f"{KH_FIELDS}/luna_512.npz") as zlu:
+        t_lu = np.linspace(0.0, 1.5, len(zlu["M"]))
+        ax2.semilogy(t_lu, zlu["M"], color=C_BLUE, lw=1.7, ls="-", label=r"LUNA ($512^2$)", zorder=2.3)
+
+    code_series_512 = [
+        (f"{KH_SUITE_SERIES}/gizmo-mfv-gku_512.txt", r"GIZMO MFV ($512^2$)", C_BROWN, "--", 1.65, 2.0),
+        (f"{KH_SUITE_SERIES}/gizmo-mfm-gku_512.txt", r"GIZMO MFM ($512^2$)", C_PURPLE, ":", 1.85, 2.1),
+        (f"{KH_SUITE_SERIES}/arepo_512.txt", r"AREPO ($512^2$)", C_RED, "-.", 1.75, 2.5),
+        (f"{KH_LCPP_SERIES}/static_512.txt", r"LUNA++ static ($512^2$)", C_ORANGE, "--", 1.8, 2.7),
+        (f"{KH_LCPP_SERIES}/moving_512.txt", r"LUNA++ moving ($512^2$)", C_GREEN, "-", 2.05, 3.0),
+    ]
+    for p_txt, lbl, col, ls, lw, zo in code_series_512:
+        arr = np.loadtxt(p_txt)
+        ax2.semilogy(arr[:, 0], arr[:, 1], color=col, ls=ls, lw=lw, label=lbl, zorder=zo)
+
+    ax2.set_xlim(0.0, 1.5)
+    ax2.set_ylim(7.0e-3, 0.22)
+    ax2.set_xlabel(r"Time $t$")
+    ax2.set_ylabel(r"KH mode amplitude $M(t)$")
+    decorate(ax2)
+    tag(ax2, "(c)", x=0.04, y=0.94)
+    h_kh, l_kh = ax2.get_legend_handles_labels()
+    h_km = dict(zip(l_kh, h_kh))
+    ord_kh = [k for k in (
+        r"LUNA++ moving ($512^2$)",
+        r"LUNA++ static ($512^2$)",
+        r"LUNA ($512^2$)",
+        r"AREPO ($512^2$)",
+        r"AthenaK ($512^2$)",
+        r"GIZMO MFM ($512^2$)",
+        r"GIZMO MFV ($512^2$)",
+        r"Pencil ($4096^2$)",
+    ) if k in h_km]
+    legend(ax2, handles=[h_km[k] for k in ord_kh], labels=ord_kh,
+           loc="lower right", fontsize=9.6, labelspacing=0.22, handlelength=1.6)
+
+    # Sync colorbar height strictly to ax1's bounding box
+    fig.canvas.draw()
+    p1 = ax1.get_position()
+    pc_pos = cax.get_position()
+    cax.set_position([p1.x1 + 0.008, p1.y0, pc_pos.width, p1.height])
+    cb = fig.colorbar(im1, cax=cax)
     cb.set_label(r"Density $\rho$")
 
-    # Panel (c): McNally et al. (2012) mode growth error vs N
-    kh_runs = parse_kh_table()
-    for key_s, lbl, col, ls, mk, mfc in [
-        ("luna", "LUNA", C_BLUE, "-", "o", C_BLUE),
-        ("static", "static Voronoi", C_ORANGE, "--", "s", "none"),
-        ("moving", "1-flux naive", C_RED, "-.", "v", C_RED),
-        ("moving-twoflux", "2-pass Heun", C_GREEN, "-", "^", C_GREEN),
-    ]:
-        r = kh_runs[key_s]
-        ax2.loglog(r[:, 0], r[:, 2], color=col, ls=ls, marker=mk, ms=6.2, lw=2.0,
-                   markerfacecolor=mfc, label=lbl)
-    ns_ref = np.array([128.0, 2048.0])
-    ax2.loglog(ns_ref, 3.5e-2 * (ns_ref / 128.0) ** -2, color=C_GRAY, ls=":", lw=1.5, label=r"slope $-2$")
-    ax2.set_xscale("log", base=2)
-    ticks_kh = [64, 128, 256, 512, 1024, 2048]
-    ax2.set_xticks(ticks_kh)
-    ax2.set_xticklabels([str(t) for t in ticks_kh])
-    ax2.minorticks_off()
-    ax2.set_xlabel(r"Cells per side $N$")
-    ax2.set_ylabel(r"KH mode-amplitude error $\max\,|e(t)|$")
-    decorate(ax2)
-    ax2.minorticks_off()
-    tag(ax2, "(c)", x=0.04, y=0.08, va="bottom")
-    legend(ax2, loc="upper right", fontsize=11.0)
-
-    save_both(fig, "fig4_kh_growth")
+    save_both(fig, "fig4_kh_growth", tight=True)
 
 
 def load_sedov_hdf5(folder):
@@ -540,7 +613,7 @@ def load_sedov_hdf5(folder):
 
 def load_sedov_luna_npz(path):
     z = np.load(path)
-    U = np.asarray(z["U"], float)  # (5, N, N, N)
+    U = np.asarray(z["U"], float)
     n = U.shape[1]
     rho = U[0]
     vx, vy, vz = U[1] / rho, U[2] / rho, U[3] / rho
@@ -601,13 +674,29 @@ def sedov_shell_profile(pos, vol, rho, v, P, n_bins=128):
 
 
 def fig5_sedov_3d():
-    """Fig. 5: 2x2 3D moving-Voronoi Sedov–Taylor blast wave at 256^3 (t = 10^4 yr):
-    (a) exact z = 25 pc planar Voronoi cross-section across the blast shell (1-pass ALE, 256^3);
-    (b) radial number density n(r) showing evacuated cavity down to 10^-3 cm^-3;
-    (c) radial velocity v_r(r);
-    (d) radial pressure P(r) comparing 1-pass ALE, 2-pass Heun, static Voronoi, LUNA, and Sedov–Taylor."""
+    """Fig. 5: 1x4 single-row page-wide 3D moving-Voronoi Sedov–Taylor blast wave at 256^3 (t = 10^4 yr)
+    with dedicated colorbar column and set_box_aspect(1.0) so all 4 panels have identical frame height & width:
+    (a) exact z = 25 pc planar Voronoi cross-section across the blast shell (LUNA++ 1-pass ALE, 256^3);
+    (b) spherically binned radial number density n(r);
+    (c) spherically binned radial velocity v_r(r);
+    (d) spherically binned radial pressure P(r)."""
     apply_style()
-    fig, axes = plt.subplots(2, 2, figsize=(FIGSIZE[0] * 2, FIGSIZE[1] * 2), layout="constrained")
+    fig = plt.figure(figsize=(26.0, 5.3))
+    gs = fig.add_gridspec(1, 8, width_ratios=[1.0, 0.045, 0.32, 1.0, 0.20, 1.0, 0.22, 1.0], wspace=0.12)
+    ax0 = fig.add_subplot(gs[0, 0])
+    cax = fig.add_subplot(gs[0, 1])
+    ax_sp = fig.add_subplot(gs[0, 2])
+    ax_sp.axis("off")
+    ax_n = fig.add_subplot(gs[0, 3])
+    sp_nv = fig.add_subplot(gs[0, 4])
+    sp_nv.axis("off")
+    ax_v = fig.add_subplot(gs[0, 5])
+    sp_vP = fig.add_subplot(gs[0, 6])
+    sp_vP.axis("off")
+    ax_P = fig.add_subplot(gs[0, 7])
+
+    for ax in (ax0, ax_n, ax_v, ax_P):
+        ax.set_box_aspect(1.0)
 
     p1 = load_sedov_hdf5(SEDOV_P1_256)
     p2 = load_sedov_hdf5(SEDOV_P2_256)
@@ -615,8 +704,6 @@ def fig5_sedov_3d():
     pl = load_sedov_luna_npz(SEDOV_LUNA_256)
     t = p1[5]
 
-    # --- (a) Exact planar slice of 3D Voronoi cells through z = 25 pc ---
-    ax0 = axes[0, 0]
     win = ((24.0, 41.0), (16.5, 33.5))
     polys, cols = sedov_plane_polygons(p1[0], p1[2], win, z_pc=25.0, pad=2.0)
     norm = matplotlib.colors.LogNorm(vmin=3e-3, vmax=4.5)
@@ -625,16 +712,12 @@ def fig5_sedov_3d():
     ax0.add_collection(pc)
     ax0.set_xlim(*win[0])
     ax0.set_ylim(*win[1])
-    ax0.set_aspect("equal")
     ax0.set_xlabel(r"$x$ [pc]")
     ax0.set_ylabel(r"$y$ [pc]")
     decorate(ax0)
     ax0.grid(False)
     tag(ax0, "(a)", x=0.04, y=0.94, color="white")
-    cb = fig.colorbar(pc, ax=ax0, fraction=0.046, pad=0.02)
-    cb.set_label(r"Number density $n$ [cm$^{-3}$]")
 
-    # Exact Sedov–Taylor self-similar solution
     rho0, e0 = MP / UNIT_RHO, 1e51 / (1e10 * MSUN * 1e10)
     r_fine = np.linspace(0.05, 22.0, 3000) * PC / KPC
     rho_ex, u_ex, P_ex, R_s = exact_sedov.solution(r_fine, t, e0, rho0, 5.0 / 3.0)
@@ -642,18 +725,18 @@ def fig5_sedov_3d():
     Rs_pc = R_s * KPC / PC
     inside = rf_pc <= 21.5
 
-    ax_n, ax_v, ax_P = axes[0, 1], axes[1, 0], axes[1, 1]
     ax_n.semilogy(rf_pc[inside], np.maximum(rho_ex[inside] * UNIT_RHO / MP, 1e-6),
                   color="0.15", lw=2.0, ls="-", label="Sedov–Taylor")
-    ax_v.plot(rf_pc[inside], u_ex[inside], color="0.15", lw=2.0, ls="-", label="Sedov–Taylor")
+    ax_v.plot(rf_pc[inside], u_ex[inside],
+              color="0.15", lw=2.0, ls="-", label="Sedov–Taylor")
     ax_P.semilogy(rf_pc[inside], np.maximum(P_ex[inside] * UNIT_P, 1e-20),
                   color="0.15", lw=2.0, ls="-", label="Sedov–Taylor")
 
     series = [
         (pl, "LUNA", C_BLUE, "-", 1.7),
-        (ps, "static Voronoi", C_ORANGE, "--", 1.7),
-        (p2, "moving, 2-pass Heun", C_RED, "-.", 1.8),
-        (p1, "moving, 1-pass ALE", C_GREEN, "-", 2.0),
+        (ps, "LUNA++ static", C_ORANGE, "--", 1.7),
+        (p2, "LUNA++ 2-pass Heun", C_RED, "-.", 1.8),
+        (p1, "LUNA++ 1-pass ALE", C_GREEN, "-", 2.0),
     ]
     for data, lbl, col, ls, lw in series:
         r_pc, n_sh, vr_sh, P_sh = sedov_shell_profile(*data[:5])
@@ -671,186 +754,279 @@ def fig5_sedov_3d():
     ax_n.set_ylim(3e-4, 10.0)
     ax_n.set_ylabel(r"Number density $n$ [cm$^{-3}$]")
     h_sed, l_sed = ax_n.get_legend_handles_labels()
-    # Order: Sedov-Taylor (0), LUNA (1), static Voronoi (2), moving 2-pass Heun (3), moving 1-pass ALE (4)
     legend(ax_n, handles=[h_sed[4], h_sed[3], h_sed[2]], labels=[l_sed[4], l_sed[3], l_sed[2]],
-           loc="lower right", fontsize=11.2)
+           loc="lower right", fontsize=10.6)
 
-    ax_v.set_ylim(-20.0, 480.0)
+    ax_v.set_ylim(-20.0, 560.0)
     ax_v.set_ylabel(r"Radial velocity $v_r$ [km s$^{-1}$]")
-    legend(ax_v, handles=[h_sed[1], h_sed[0]], labels=[l_sed[1], l_sed[0]],
-           loc="upper left", fontsize=11.2)
 
     ax_P.set_ylim(2e-13, 3e-8)
     ax_P.set_ylabel(r"Pressure $P$ [erg cm$^{-3}$]")
+    legend(ax_P, handles=[h_sed[1], h_sed[0]], labels=[l_sed[1], l_sed[0]],
+           loc="lower left", fontsize=10.6)
 
-    save_both(fig, "fig5_sedov_3d")
+    fig.canvas.draw()
+    p0 = ax0.get_position()
+    pc_pos = cax.get_position()
+    cax.set_position([p0.x1 + 0.006, p0.y0, pc_pos.width, p0.height])
+    cb = fig.colorbar(pc, cax=cax)
+    cb.set_label(r"Number density $n$ [cm$^{-3}$]")
+
+    save_both(fig, "fig5_sedov_3d", tight=True)
 
 
-def parse_dims_1d_2d(dim):
+def parse_dims_side(dim):
     path = sorted(glob.glob(f"{DIMS_LOGS}/dims-{dim}-*.out"))[-1]
     ours, luna_d = {}, defaultdict(list)
     for block in re.split(r"^== ", open(path).read(), flags=re.M)[1:]:
         head = block.split("\n")[0].split()
         side = int(head[1])
-        cells = side ** dim if dim > 1 else side
         if head[0] == "luna":
             perf = [float(x) for x in re.findall(r"perf = ([\d.]+) Mcells", block)]
             if perf:
-                luna_d[cells].append(statistics.median(perf))
+                luna_d[side].append(statistics.median(perf))
             continue
         if head[0] != "ours":
             continue
         mode = "static" if head[2] == "static" else head[2]
         whole = re.search(r"^ours: .*?M_cell_updates_per_s=([\d.]+)", block, re.M)
         if whole:
-            ours[cells, mode] = float(whole[1])
-    return ours, {c: statistics.median(v) for c, v in luna_d.items()}
+            ours[side, mode] = float(whole[1])
+    return ours, {s: statistics.median(v) for s, v in luna_d.items()}
 
 
 def fig6_roofline_scaling():
-    """Fig. 6: 2x2 GPU throughput & memory scaling across 1D, 2D, and 3D:
-    (a) 1D & 2D A100 throughput (Mcell/s) across static, moving Voronoi, and LUNA;
-    (b) 3D A100 throughput (Mcell/s): fixed-grid CUDA, LUNA Pallas, static Voronoi, 1-pass ALE, 2-pass Heun;
-    (c) 3D peak GPU memory footprint (GB) vs resolution (single y-axis, 40 GiB A100 limit);
-    (d) Forward, JVP (tangent), and VJP (adjoint) throughput (Mcell/s) across static & moving Voronoi."""
+    """Fig. 6: 3x2 (3 columns x 2 rows) page-wide NVIDIA A100-SXM4-40GB aggregate cell updates/s,
+    memory & derivative scaling across 1D, 2D, and 3D in Gcell updates/s (10^9 cell updates per second)
+    with STRICT power-of-two ticks (N, N^2, N^3) on EVERY panel:
+    (a) 1D aggregate cell updates [Gcell updates/s] vs Cells N (256..65536);
+    (b) 2D aggregate cell updates [Gcell updates/s] vs Cells N^2 (256^2..4096^2);
+    (c) 3D aggregate cell updates [Gcell updates/s] vs Cells N^3 (32^3..512^3);
+    (d) 3D peak GPU memory [GB] vs Cells N^3 (32^3..512^3);
+    (e) 2D LUNA++ moving-Voronoi forward / tangent (JVP) / adjoint (VJP) [Gcell updates/s] vs Cells N^2 (64^2..2048^2);
+    (f) 3D LUNA++ moving-Voronoi forward / tangent (JVP) / adjoint (VJP) [Gcell updates/s] vs Cells N^3 (16^3..64^3)."""
     apply_style()
-    fig, axes = plt.subplots(2, 2, figsize=(FIGSIZE[0] * 2, FIGSIZE[1] * 2))
-    fig.subplots_adjust(wspace=0.26, hspace=0.28)
+    fig, axes = plt.subplots(2, 3, figsize=(FIGSIZE[0] * 3, FIGSIZE[1] * 2), layout="constrained")
 
-    # --- (a) 1D & 2D throughput vs total cell count ---
-    ax_a = axes[0, 0]
-    o1, l1 = parse_dims_1d_2d(1)
-    o2, l2 = parse_dims_1d_2d(2)
+    ylabel_gcell = "Aggregate cell updates [Gcell updates/s]"
 
-    c1_l = sorted(l1)
-    c1_s = sorted(c for (c, m) in o1 if m == "static")
-    c2_l = sorted(l2)
-    c2_s = sorted(c for (c, m) in o2 if m == "static")
-    c2_m = sorted(c for (c, m) in o2 if m == "two-pass")
+    # --- (a) 1D aggregate cell updates/s vs power-of-two Cells N (256..65536) ---
+    ax_1d = axes[0, 0]
+    lad_all = json.load(open(LADDER_JSON))
+    g1_by_ser = defaultdict(dict)
+    for r in lad_all:
+        if r["problem"] == "toro-1" and r.get("reached", 1) and 256 <= int(r["N"]) <= 65536:
+            n_i = int(r["N"])
+            if (n_i & (n_i - 1)) == 0:
+                g1_by_ser[r["series"]][n_i] = n_i * int(r["steps"]) / float(r["wall_s"]) / 1e9
+    for ser, lbl, col, ls, mk, mfc in [
+        ("luna-mc", "LUNA", C_BLUE, "-", "o", C_BLUE),
+        ("static", "LUNA++ static", C_ORANGE, "--", "s", "none"),
+        ("moving", "LUNA++ moving", C_GREEN, "-", "^", C_GREEN),
+    ]:
+        ns_s = sorted(g1_by_ser[ser])
+        ax_1d.loglog(ns_s, [g1_by_ser[ser][s] for s in ns_s],
+                     color=col, ls=ls, marker=mk, ms=5.8, lw=2.0, markerfacecolor=mfc, label=lbl)
 
-    ax_a.loglog(c1_l, [l1[c] for c in c1_l], color=C_BLUE, ls="-", marker="o", ms=5.8, lw=2.0, label="1D LUNA")
-    ax_a.loglog(c1_s, [o1[c, "static"] for c in c1_s], color=C_ORANGE, ls="--", marker="s", ms=5.8, lw=2.0,
-                markerfacecolor="none", label="1D luna-cpp")
-    ax_a.loglog(c2_l, [l2[c] for c in c2_l], color=C_BLUE, ls="-.", marker="^", ms=5.8, lw=1.9, label="2D LUNA")
-    ax_a.loglog(c2_s, [o2[c, "static"] for c in c2_s], color=C_ORANGE, ls=":", marker="D", ms=5.5, lw=1.9, label="2D static Voronoi")
-    ax_a.loglog(c2_m, [o2[c, "two-pass"] for c in c2_m], color=C_GREEN, ls="-", marker="v", ms=5.8, lw=2.0, label="2D moving Voronoi")
+    ax_1d.set_xscale("log", base=2)
+    shown_1d = [256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
+    ax_1d.set_xticks(shown_1d)
+    ax_1d.set_xticklabels(["256", "512", "1024", "2048", "4096", "8192", "16384", "32768", "65536"], fontsize=9.5)
+    ax_1d.minorticks_off()
+    ax_1d.set_ylim(5e-4, 3.0)
+    ax_1d.set_xlabel(r"1D cells $N$")
+    ax_1d.set_ylabel(ylabel_gcell)
+    decorate(ax_1d)
+    ax_1d.minorticks_off()
+    tag(ax_1d, "(a)", x=0.04, y=0.94)
+    legend(ax_1d, loc="lower right", fontsize=11)
 
-    ax_a.set_xlabel(r"Total cells $N_{\rm cells}$")
-    ax_a.set_ylabel(r"Throughput [Mcell s$^{-1}$]")
-    ax_a.set_ylim(20, 8000)
-    decorate(ax_a)
-    tag(ax_a, "(a)", x=0.04, y=0.94)
-    legend(ax_a, loc="lower right", fontsize=10.8)
+    # --- (b) 2D aggregate cell updates/s vs pure powers of two N^2 (256^2..4096^2) ---
+    ax_2d = axes[0, 1]
+    o2, l2 = parse_dims_side(2)
+    ticks_2d = [256, 512, 1024, 2048, 4096]
+    s2_l = [s for s in ticks_2d if s in l2]
+    s2_s = [s for s in ticks_2d if (s, "static") in o2]
+    s2_1p = [s for s in ticks_2d if (s, "one-pass") in o2]
+    s2_2p = [s for s in ticks_2d if (s, "two-pass") in o2]
 
-    # --- (b) & (c) 3D A100 scan from docs/data/scan_1gpu_33661851.csv ---
+    ax_2d.loglog(s2_l, [l2[s] * 1e-3 for s in s2_l], color=C_BLUE, ls="-", marker="o", ms=5.8, lw=2.0, label="LUNA")
+    ax_2d.loglog(s2_s, [o2[s, "static"] * 1e-3 for s in s2_s], color=C_ORANGE, ls="--", marker="s", ms=5.8, lw=2.0,
+                 markerfacecolor="none", label="LUNA++ static")
+    ax_2d.loglog(s2_1p, [o2[s, "one-pass"] * 1e-3 for s in s2_1p], color=C_GREEN, ls="-", marker="D", ms=5.8, lw=2.0,
+                 label="LUNA++ 1-pass ALE")
+    ax_2d.loglog(s2_2p, [o2[s, "two-pass"] * 1e-3 for s in s2_2p], color=C_GREEN, ls="--", marker="D", ms=5.8, lw=1.9,
+                 markerfacecolor="none", label="LUNA++ 2-pass Heun")
+
+    ax_2d.set_xscale("log", base=2)
+    ax_2d.set_xticks(ticks_2d)
+    ax_2d.set_xticklabels([f"${s}^2$" for s in ticks_2d])
+    ax_2d.minorticks_off()
+    ax_2d.set_ylim(0.05, 3.0)
+    ax_2d.set_xlabel(r"2D cells $N^2$")
+    ax_2d.set_ylabel(ylabel_gcell)
+    decorate(ax_2d)
+    ax_2d.minorticks_off()
+    tag(ax_2d, "(b)", x=0.04, y=0.94)
+    legend(ax_2d, loc="lower right", fontsize=10.8)
+
+    # --- (c) & (d) 3D aggregate cell updates/s & peak GPU memory vs pure powers of two N^3 (32^3..512^3) ---
     scan = defaultdict(dict)
     for row in csv.DictReader(open(SCAN_1GPU)):
-        gps = float(row["gps"]) * 1e3 if row["gps"] and float(row["gps"]) > 0 else None  # Mcell/s
+        sz = int(row["size"])
+        if (sz & (sz - 1)) != 0:
+            continue
+        gps = float(row["gps"]) if row["gps"] and float(row["gps"]) > 0 else None
         gb = float(row["gb"]) if row["gb"] and float(row["gb"]) > 0 else None
-        scan[row["mode"], row["precision"]][int(row["size"])] = (gps, gb)
+        scan[row["mode"], row["precision"]][sz] = (gps, gb)
 
-    ax_b, ax_c = axes[0, 1], axes[1, 0]
+    ax_3d, ax_mem = axes[0, 2], axes[1, 0]
     curves_3d = [
-        (("grid", "FP64"), "fixed-grid CUDA (FP64)", C_RED, "-", "o", C_RED),
-        (("luna", "FP64"), "LUNA Pallas (FP64)", C_BLUE, "-", "s", C_BLUE),
-        (("static", "grad16"), "static Voronoi (grad16)", C_ORANGE, "--", "^", C_ORANGE),
-        (("moving1p", "grad16"), "moving, 1-pass ALE", C_GREEN, "-", "D", C_GREEN),
-        (("moving", "grad16"), "moving, 2-pass Heun", C_GREEN, "--", "D", "none"),
+        (("grid", "FP64"), "fixed-grid CUDA", C_RED, "-", "o", C_RED),
+        (("luna", "FP64"), "LUNA", C_BLUE, "-", "s", C_BLUE),
+        (("static", "grad16"), "LUNA++ static", C_ORANGE, "--", "^", "none"),
+        (("moving1p", "grad16"), "LUNA++ 1-pass ALE", C_GREEN, "-", "D", C_GREEN),
+        (("moving", "grad16"), "LUNA++ 2-pass Heun", C_GREEN, "--", "D", "none"),
     ]
-    sides_all = [32, 64, 128, 192, 256, 384, 512]
     for key_s, lbl, col, ls, mk, mfc in curves_3d:
         d_s = scan[key_s]
         have_t = sorted(s for s in d_s if d_s[s][0] is not None)
         have_m = sorted(s for s in d_s if d_s[s][1] is not None)
         if have_t:
-            ax_b.loglog([s ** 3 for s in have_t], [d_s[s][0] for s in have_t],
-                        color=col, ls=ls, marker=mk, ms=6.0, lw=2.0, markerfacecolor=mfc, label=lbl)
+            ax_3d.loglog(have_t, [d_s[s][0] for s in have_t],
+                         color=col, ls=ls, marker=mk, ms=5.8, lw=2.0, markerfacecolor=mfc, label=lbl)
         if have_m:
-            ax_c.loglog([s ** 3 for s in have_m], [d_s[s][1] for s in have_m],
-                        color=col, ls=ls, marker=mk, ms=6.0, lw=2.0, markerfacecolor=mfc, label=lbl)
+            ax_mem.loglog(have_m, [d_s[s][1] for s in have_m],
+                          color=col, ls=ls, marker=mk, ms=5.8, lw=2.0, markerfacecolor=mfc, label=lbl)
 
     ticks_3d = [32, 64, 128, 256, 512]
-    for ax in (ax_b, ax_c):
-        ax.set_xticks([s ** 3 for s in ticks_3d])
+    for ax in (ax_3d, ax_mem):
+        ax.set_xscale("log", base=2)
+        ax.set_xticks(ticks_3d)
         ax.set_xticklabels([f"${s}^3$" for s in ticks_3d])
         ax.minorticks_off()
-        ax.set_xlabel(r"Grid size $n_x^3$")
+        ax.set_xlabel(r"3D cells $N^3$")
         decorate(ax)
         ax.minorticks_off()
 
-    ax_b.set_ylabel(r"Throughput [Mcell s$^{-1}$]")
-    ax_b.set_ylim(15, 5000)
-    tag(ax_b, "(b)", x=0.04, y=0.94)
-    hb, lb = ax_b.get_legend_handles_labels()
-    # Order: fixed-grid CUDA (0), LUNA Pallas (1), static Voronoi (2), moving 1-pass ALE (3), moving 2-pass Heun (4)
-    legend(ax_b, handles=[hb[0], hb[1], hb[2]], labels=[lb[0], lb[1], lb[2]],
-           loc="lower right", fontsize=11)
+    ax_3d.set_ylabel(ylabel_gcell)
+    ax_3d.set_ylim(0.015, 5.0)
+    tag(ax_3d, "(c)", x=0.04, y=0.94)
+    h3, l3 = ax_3d.get_legend_handles_labels()
+    legend(ax_3d, handles=[h3[0], h3[1], h3[2]], labels=[l3[0], l3[1], l3[2]],
+           loc="lower right", fontsize=10.8)
 
-    ax_c.axhline(42.4, color=C_GRAY, ls=":", lw=1.4, label="A100 40 GiB")
-    ax_c.set_ylabel("Peak GPU memory [GB]")
-    ax_c.set_ylim(0.004, 80.0)
-    tag(ax_c, "(c)", x=0.04, y=0.94)
-    hc, lc = ax_c.get_legend_handles_labels()
-    legend(ax_c, handles=[hc[3], hc[4], hc[5]], labels=[lc[3], lc[4], lc[5]],
-           loc="lower right", fontsize=11)
+    ax_mem.axhline(42.4, color=C_GRAY, ls=":", lw=1.4, label="A100 40 GiB")
+    ax_mem.set_ylabel("Peak GPU memory [GB]")
+    ax_mem.set_ylim(0.004, 80.0)
+    tag(ax_mem, "(d)", x=0.04, y=0.94)
+    hm, lm = ax_mem.get_legend_handles_labels()
+    legend(ax_mem, handles=[hm[3], hm[4], hm[5]], labels=[lm[3], lm[4], lm[5]],
+           loc="lower right", fontsize=10.8)
 
-    # --- (d) Continuous Forward, Tangent (JVP), and Adjoint (VJP) throughput scaling vs cell count on A100 ---
-    # Measured directly across 2D moving Voronoi (64^2..2048^2) and 3D moving Voronoi (16^3..64^3):
-    ax_d = axes[1, 1]
+    # --- (e) 2D LUNA++ moving-Voronoi Forward / Tangent (JVP) / Adjoint (VJP) [Gcell updates/s] vs Cells N^2 ---
+    ax_d2 = axes[1, 1]
     pts_2d = []
     for npz_p in ("/ptmp/uli/luna-cpp-paper/runs/kh_twin_cpp_moving_64_cic.npz",
-                  "/ptmp/uli/luna-cpp-paper/runs/kh_twin_cpp_moving_128_cic.npz"):
+                  "/ptmp/uli/luna-cpp-paper/runs/kh_twin_cpp_moving_128_cic.npz",
+                  "/ptmp/uli/luna-cpp-paper/runs/kh_twin_cpp_moving_256.npz"):
         if os.path.isfile(npz_p):
             dz = np.load(npz_p)
             st = int(dz["steps"])
-            nc = int(dz["n"]) ** 2
-            pts_2d.append((nc,
-                           nc / (float(np.median(dz["ms_forward"])) / st) / 1e3,
-                           nc / (float(np.median(dz["ms_tangent"])) / st) / 1e3,
-                           nc / (float(np.median(dz["ms_adjoint"])) / st) / 1e3))
-    # Add 256^2 (job 33734503: 3340 steps, fwd 1775 ms, tan 4778 ms, adj 10303 ms)
-    # plus 1024^2 and 2048^2 (jobs 33598781 & 33600595)
+            side = int(dz["n"])
+            nc = side ** 2
+            pts_2d.append((side,
+                           nc / (float(np.median(dz["ms_forward"])) / st) / 1e6,
+                           nc / (float(np.median(dz["ms_tangent"])) / st) / 1e6,
+                           nc / (float(np.median(dz["ms_adjoint"])) / st) / 1e6))
     pts_2d.extend([
-        (256 ** 2, 65536 / (1775.0 / 3340.0) / 1e3, 65536 / (4778.0 / 3340.0) / 1e3, 65536 / (10303.0 / 3340.0) / 1e3),
-        (1024 ** 2, 1048576 / 3.793 / 1e3, 1048576 / 9.249 / 1e3, 1048576 / 17.670 / 1e3),
-        (2048 ** 2, 4194304 / 14.047 / 1e3, 4194304 / 35.207 / 1e3, 4194304 / 67.609 / 1e3),
+        (1024, 1048576 / 3.793 / 1e6, 1048576 / 9.249 / 1e6, 1048576 / 17.670 / 1e6),
+        (2048, 4194304 / 14.047 / 1e6, 4194304 / 35.207 / 1e6, 4194304 / 67.609 / 1e6),
     ])
     pts_2d.sort(key=lambda x: x[0])
 
-    pts_3d = []
+    s2_d = [p[0] for p in pts_2d]
+    ax_d2.loglog(s2_d, [p[1] for p in pts_2d], color=C_BLUE, ls="-", marker="o", ms=5.8, lw=2.0, label="LUNA++ forward")
+    ax_d2.loglog(s2_d, [p[2] for p in pts_2d], color=C_ORANGE, ls="--", marker="s", ms=5.8, lw=2.0,
+                 markerfacecolor="none", label="LUNA++ tangent (JVP)")
+    ax_d2.loglog(s2_d, [p[3] for p in pts_2d], color=C_GREEN, ls="-", marker="^", ms=6.0, lw=2.0, label="LUNA++ adjoint (VJP)")
+
+    ax_d2.set_xscale("log", base=2)
+    ticks_d2 = [64, 128, 256, 512, 1024, 2048]
+    ax_d2.set_xticks(ticks_d2)
+    ax_d2.set_xticklabels([f"${s}^2$" for s in ticks_d2])
+    ax_d2.minorticks_off()
+    ax_d2.set_ylim(2e-3, 0.5)
+    ax_d2.set_xlabel(r"2D moving cells $N^2$")
+    ax_d2.set_ylabel(ylabel_gcell)
+    decorate(ax_d2)
+    ax_d2.minorticks_off()
+    tag(ax_d2, "(e)", x=0.04, y=0.94)
+    legend(ax_d2, loc="lower right", fontsize=10.8)
+
+    # --- (f) 3D LUNA++ moving-Voronoi Forward / Tangent (JVP) / Adjoint (VJP) [Gcell updates/s] vs Cells N^3 ---
+    ax_d3 = axes[1, 2]
+    pts_3d_mov = []
     for npz_p in ("/ptmp/uli/luna-cpp-paper/runs/fli_moving_16_sanity.npz",
                   "/ptmp/uli/luna-cpp-paper/runs/fli_cpp_moving_32.npz",
                   "/ptmp/uli/luna-cpp-paper/runs/fli_cpp_moving_64.npz"):
         if os.path.isfile(npz_p):
             dz = np.load(npz_p)
             st = int(dz["steps"])
-            nc = int(dz["n"]) ** 3
-            pts_3d.append((nc,
-                           nc / (float(np.median(dz["ms_forward"])) / st) / 1e3,
-                           nc / (float(dz["ms_tangent"]) / st) / 1e3,
-                           nc / (float(np.median(dz["ms_adjoint"])) / st) / 1e3))
-    pts_3d.sort(key=lambda x: x[0])
+            side = int(dz["n"])
+            nc = side ** 3
+            pts_3d_mov.append((side,
+                               nc / (float(np.median(dz["ms_forward"])) / st) / 1e6,
+                               nc / (float(dz["ms_tangent"]) / st) / 1e6,
+                               nc / (float(np.median(dz["ms_adjoint"])) / st) / 1e6))
+    pts_3d_mov.sort(key=lambda x: x[0])
 
-    c2 = [p[0] for p in pts_2d]
-    ax_d.loglog(c2, [p[1] for p in pts_2d], color=C_BLUE, ls="-", marker="o", ms=5.8, lw=2.0, label="2D forward")
-    ax_d.loglog(c2, [p[2] for p in pts_2d], color=C_ORANGE, ls="-", marker="s", ms=5.8, lw=2.0, label="2D tangent (JVP)")
-    ax_d.loglog(c2, [p[3] for p in pts_2d], color=C_GREEN, ls="-", marker="^", ms=6.0, lw=2.0, label="2D adjoint (VJP)")
+    s3_d = [p[0] for p in pts_3d_mov]
+    ax_d3.loglog(s3_d, [p[1] for p in pts_3d_mov], color=C_BLUE, ls="-", marker="o", ms=6.0, lw=2.0, label="LUNA++ forward")
+    ax_d3.loglog(s3_d, [p[2] for p in pts_3d_mov], color=C_ORANGE, ls="--", marker="s", ms=6.0, lw=2.0,
+                 markerfacecolor="none", label="LUNA++ tangent (JVP)")
+    ax_d3.loglog(s3_d, [p[3] for p in pts_3d_mov], color=C_GREEN, ls="-", marker="^", ms=6.2, lw=2.0, label="LUNA++ adjoint (VJP)")
 
-    if pts_3d:
-        c3 = [p[0] for p in pts_3d]
-        ax_d.loglog(c3, [p[1] for p in pts_3d], color=C_BLUE, ls="--", marker="o", ms=5.8, lw=1.8, markerfacecolor="none")
-        ax_d.loglog(c3, [p[2] for p in pts_3d], color=C_ORANGE, ls="--", marker="s", ms=5.8, lw=1.8, markerfacecolor="none")
-        ax_d.loglog(c3, [p[3] for p in pts_3d], color=C_GREEN, ls="--", marker="^", ms=6.0, lw=1.8, markerfacecolor="none",
-                    label="3D moving (dashed)")
-
-    ax_d.set_ylim(0.25, 600.0)
-    ax_d.set_xlabel(r"Moving-Voronoi cells $N_{\rm cells}$")
-    ax_d.set_ylabel(r"Throughput [Mcell s$^{-1}$]")
-    decorate(ax_d)
-    tag(ax_d, "(d)", x=0.04, y=0.94)
-    legend(ax_d, loc="lower right", fontsize=10.8)
+    ax_d3.set_xscale("log", base=2)
+    ticks_d3 = [16, 32, 64]
+    ax_d3.set_xticks(ticks_d3)
+    ax_d3.set_xticklabels([f"${s}^3$" for s in ticks_d3])
+    ax_d3.minorticks_off()
+    ax_d3.set_xlim(13, 80)
+    ax_d3.set_ylim(2.5e-4, 0.045)
+    ax_d3.set_xlabel(r"3D moving cells $N^3$")
+    ax_d3.set_ylabel(ylabel_gcell)
+    decorate(ax_d3)
+    ax_d3.minorticks_off()
+    tag(ax_d3, "(f)", x=0.04, y=0.94)
+    legend(ax_d3, loc="lower right", fontsize=10.8)
 
     save_both(fig, "fig6_roofline_scaling")
+
+
+def fig7_autodiff_kh_twin():
+    """Fig. 7: 1x3 2D LUNA++ moving-Voronoi KH seed inversion (delegates to scripts/examples/plot_fig7_kh_moving.py)."""
+    script = os.path.join(HERE, "examples", "plot_fig7_kh_moving.py")
+    cm = "/ptmp/uli/luna-cpp-paper/runs/kh_twin_cpp_moving_64_cic.npz"
+    cs = "/ptmp/uli/luna-cpp-paper/runs/kh_twin_cpp_static_256.npz"
+    lu = "/ptmp/uli/luna-cpp-adx/runs/kh_twin/kh_twin_luna_256.npz"
+    out_p = os.path.join(OUT, "fig7_autodiff_kh_twin")
+    rc = subprocess.call([sys.executable, script, cm, cs, lu, out_p])
+    if rc != 0:
+        raise RuntimeError(f"plot_fig7_kh_moving.py exited with {rc}")
+
+
+def fig8_autodiff_field_inference():
+    """Fig. 8: 1x4 3D supersonic field-level inference (delegates to scripts/examples/plot_fig8_field_inference_moving.py)."""
+    script = os.path.join(HERE, "examples", "plot_fig8_field_inference_moving.py")
+    m32 = "/ptmp/uli/luna-cpp-paper/runs/fli_cpp_moving_32.npz"
+    m64 = "/ptmp/uli/luna-cpp-paper/runs/fli_cpp_moving_64.npz"
+    s64 = "/ptmp/uli/luna-cpp-paper/runs/fli_cpp_static_64.npz"
+    s32 = "/ptmp/uli/luna-cpp-paper/runs/fli_cpp_static_32.npz"
+    out_p = os.path.join(OUT, "fig8_autodiff_field_inference")
+    rc = subprocess.call([sys.executable, script, m32, m64, s64, out_p, s32])
+    if rc != 0:
+        raise RuntimeError(f"plot_fig8_field_inference_moving.py exited with {rc}")
 
 
 ALL_FUNCS = {
@@ -860,6 +1036,8 @@ ALL_FUNCS = {
     "4": fig4_kh_growth,
     "5": fig5_sedov_3d,
     "6": fig6_roofline_scaling,
+    "7": fig7_autodiff_kh_twin,
+    "8": fig8_autodiff_field_inference,
 }
 
 
