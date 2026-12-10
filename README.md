@@ -345,11 +345,11 @@ More ideas, each with a first test: [docs/ideas.md](docs/ideas.md).
 
 ![Figure 2: Titarev–Toro and LeBlanc moving-mesh benchmarks](code_paper_figs/fig2_titarev_toro_leblanc.png)
 
-**Figure 2.** Extreme Lagrangian moving-mesh advantage in 1D across `LUNA++` (moving and static), `LUNA`, `AREPO`, kernel-equilibrated `GIZMO` MFM and MFV, `OpenGadget-3` (WC4 SPH), and exact / `AthenaK` PPMX references: **(a)** post-shock high-frequency entropy wave train in the Titarev–Toro test ($2048$) against converged `LUNA` and `AthenaK` PPMX ($65536$); **(b)** Titarev–Toro $L_1(\rho)$ convergence across powers of two ($512$ to $16384$); **(c)** full LeBlanc shock tube ($10^9$ thermal-energy ratio, $1024$) and **(d)** zoom around the contact and shock front.
+**Figure 2.** Extreme Lagrangian moving-mesh advantage in 1D across `LUNA++` (moving and static), `LUNA`, `AREPO`, kernel-equilibrated `GIZMO` MFM and MFV, `OpenGadget-3` (WC4 SPH), and exact / `AthenaK` PPMX references: **(a)** post-shock high-frequency entropy wave train in the Titarev–Toro test ($2048$) against converged `LUNA` and `AthenaK` PPMX ($65536$); **(b)** Titarev–Toro $L_1(\rho)$ convergence across powers of two ($512$ to $16384$); **(c)** full LeBlanc shock tube ($10^9$ thermal-energy ratio; $1024$ cells for `LUNA++`, `LUNA`, and `AREPO`, $16384$ equal-mass particles for `GIZMO` MFM/MFV and `OpenGadget-3`) and **(d)** zoom around the contact and shock front.
 
 ![Figure 3: Single-pass vs two-pass moving-mesh second-order convergence](code_paper_figs/fig3_moving_convergence_1pass_2pass.png)
 
-**Figure 3.** Second-order $\mathcal{O}(N^{-2})$ moving-mesh convergence of `LUNA++`: **(a)** 1D smooth nonlinear simple wave $L_1(\rho)$ from $256$ to $16384$; **(b)** 3D nonlinear Yee isentropic vortex $L_1(\rho)$ from $32^3$ to $256^3$, showing that the single-pass midpoint ALE scheme (`LUNA++` 1-pass ALE) matches two-pass Heun (`LUNA++` 2-pass Heun) at second order while naive single-flux evaluation degrades to first order.
+**Figure 3.** Second-order $\mathcal{O}(N^{-2})$ moving-mesh convergence of `LUNA++` compared against `LUNA`, `AREPO`, and `AREPO2`: **(a)** 1D smooth nonlinear simple wave $L_1(\rho)$ from $256$ to $16384$ (`AREPO` and `AREPO2` from $256$ to $4096$); **(b)** 3D nonlinear Yee isentropic vortex $L_1(\rho)$ from $32^3$ to $256^3$ (`AREPO` and `AREPO2` from $32^3$ to $128^3$), showing that the single-pass midpoint ALE scheme (`LUNA++` 1-pass ALE) matches two-pass Heun (`LUNA++` 2-pass Heun) at second order while naive single-flux evaluation degrades to first order.
 
 ![Figure 4: 2D Kelvin–Helmholtz instability roll-up and growth rate](code_paper_figs/fig4_kh_growth.png)
 

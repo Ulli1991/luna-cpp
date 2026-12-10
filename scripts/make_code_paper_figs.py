@@ -12,9 +12,9 @@ and all Ulli requests:
   * Fig. 1: 3x3 (Sod 512, Shu–Osher 1024, Woodward–Colella 2048 comparing LUNA++ moving & static, LUNA, AREPO,
     kernel-equilibrated GIZMO MFM, GIZMO MFV, OpenGadget-3 WC4 SPH, and Exact / AthenaK PPMX)
   * Fig. 2: 1x4 single row (a) Titarev–Toro wave train (2048 vs LUNA/AthenaK 65536), (b) Titarev–Toro L1(rho)
-    vs 512..16384, (c) full LeBlanc shock tube (1024), (d) LeBlanc contact & shock zoom — with ALL codes' legend
-    ONLY in the right-most / bottom-right panel (d)!
-  * Fig. 3: 1x2 (1D smooth wave 256..16384; 3D Yee vortex 32^3..256^3 1-pass ALE vs 2-pass Heun)
+    vs 512..16384, (c) full LeBlanc shock tube (1024 mesh; 16384 equal-mass particles for MFM/MFV/OpenGadget-3),
+    (d) LeBlanc contact & shock zoom — with ALL codes' legend ONLY in the right-most / bottom-right panel (d)!
+  * Fig. 3: 1x2 (1D smooth wave 256..16384 + AREPO/AREPO2; 3D Yee vortex 32^3..256^3 1-pass ALE vs 2-pass Heun + AREPO/AREPO2)
   * Fig. 4: 1x3 with matched square axis boxes & dedicated colorbar cax: (a) 2048^2 KH roll-up, (b) 1024^2 billow zoom,
     (c) McNally et al. (2012) KH instability mode-amplitude growth M(t) across codes (LUNA++ moving & static, LUNA,
     AREPO, GIZMO MFM, GIZMO MFV, AthenaK PPMX, Pencil 4096^2)
@@ -61,6 +61,8 @@ REFS = "/raven/u/uli/luna-reference-solutions"
 LAD_RUNS = f"{VOR_RUNS}/build-1dtests/runs"
 LADDER_JSON = f"{VOR_RUNS}/build-1dtests/report/ladder_1d.json"
 CODES_ROWS = "/ptmp/uli/luna-cpp-codes-suite/runs/1d/rows"
+CODES_3D_OUT = "/ptmp/uli/luna-cpp-codes-suite/runs/3d/out"
+AREPO2_CONV = "/ptmp/uli/luna-cpp-paper/arepo2_conv"
 GIZMO_EQ_ROWS = "/ptmp/uli/luna-cpp-paper/gizmo_1d_eqmass/rows"
 VORTEX_LOGS = f"{VOR_RUNS}/build-1ddiag/logs"
 VORTEX_ONEPASS = os.path.join(REPO, "docs", "data", "vortex_3d_onepass_33640877.txt")
@@ -318,21 +320,24 @@ def fig2_titarev_toro_leblanc():
     ax_lbz.semilogy(x_lbe[m_ez], rho_lbe[m_ez], color="0.15", lw=2.0, ls="-", label="Exact / AthenaK")
 
     lb_curves = []
-    if os.path.isfile(f"{GIZMO_EQ_ROWS}/opengadget3-wc4_leblanc_1024.npy"):
-        lb_curves.append((GIZMO_EQ_ROWS, "opengadget3-wc4", "OpenGadget-3", C_CYAN, ":", 1.5, "X"))
-    if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfv-eq_leblanc_1024.npy"):
-        lb_curves.append((GIZMO_EQ_ROWS, "gizmo-mfv-eq", "GIZMO MFV", C_BROWN, "--", 1.5, "P"))
-    if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfm-eq_leblanc_1024.npy"):
-        lb_curves.append((GIZMO_EQ_ROWS, "gizmo-mfm-eq", "GIZMO MFM", C_PURPLE, ":", 1.65, "v"))
+    n_og_lb = 16384 if os.path.isfile(f"{GIZMO_EQ_ROWS}/opengadget3-wc4_leblanc_16384.npy") else 1024
+    if os.path.isfile(f"{GIZMO_EQ_ROWS}/opengadget3-wc4_leblanc_{n_og_lb}.npy"):
+        lb_curves.append((GIZMO_EQ_ROWS, "opengadget3-wc4", n_og_lb, "OpenGadget-3", C_CYAN, ":", 1.5, "X"))
+    n_mfv_lb = 16384 if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfv-eq_leblanc_16384.npy") else 1024
+    if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfv-eq_leblanc_{n_mfv_lb}.npy"):
+        lb_curves.append((GIZMO_EQ_ROWS, "gizmo-mfv-eq", n_mfv_lb, "GIZMO MFV", C_BROWN, "--", 1.5, "P"))
+    n_mfm_lb = 16384 if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfm-eq_leblanc_16384.npy") else 1024
+    if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfm-eq_leblanc_{n_mfm_lb}.npy"):
+        lb_curves.append((GIZMO_EQ_ROWS, "gizmo-mfm-eq", n_mfm_lb, "GIZMO MFM", C_PURPLE, ":", 1.65, "v"))
     lb_curves.extend([
-        (CODES_ROWS, "arepo-x", "AREPO", C_RED, "-.", 1.6, "D"),
-        (LAD_RUNS, "luna-mc", "LUNA", C_BLUE, "-", 1.65, "o"),
-        (LAD_RUNS, "static", "LUNA++ static", C_ORANGE, "--", 1.65, "s"),
-        (LAD_RUNS, "moving", "LUNA++ moving", C_GREEN, "-", 2.0, "^"),
+        (CODES_ROWS, "arepo-x", 1024, "AREPO", C_RED, "-.", 1.6, "D"),
+        (LAD_RUNS, "luna-mc", 1024, "LUNA", C_BLUE, "-", 1.65, "o"),
+        (LAD_RUNS, "static", 1024, "LUNA++ static", C_ORANGE, "--", 1.65, "s"),
+        (LAD_RUNS, "moving", 1024, "LUNA++ moving", C_GREEN, "-", 2.0, "^"),
     ])
 
-    for root, ser, lbl, col, ls, lw, mk in lb_curves:
-        x, rho, *_ = load_1d_run(root, ser, "leblanc", 1024)
+    for root, ser, n_lb, lbl, col, ls, lw, mk in lb_curves:
+        x, rho, *_ = load_1d_run(root, ser, "leblanc", n_lb)
         m_full = (x >= 0.0) & (x <= 1.0)
         ax_lbf.semilogy(x[m_full], rho[m_full], color=col, ls=ls, lw=lw)
 
@@ -390,8 +395,26 @@ def load_vortex_rows():
     return out
 
 
+def norm3d_vortex_avg_rho(npy_path, nx_val):
+    if not os.path.isfile(npy_path):
+        return None
+    cache = npy_path + ".norm3d_avg.json"
+    if os.path.isfile(cache) and os.path.getmtime(cache) >= os.path.getmtime(npy_path):
+        return float(json.load(open(cache))["avg_rho"])
+    out = subprocess.check_output(
+        [sys.executable, os.path.join(HERE, "norm3d.py"), "vortex", npy_path, str(nx_val)],
+        text=True,
+    )
+    m = re.search(r"\| avg (\S+) (\S+) (\S+) \|", out)
+    if not m:
+        return None
+    vals = {"avg_rho": float(m.group(1)), "avg_v": float(m.group(2)), "avg_P": float(m.group(3))}
+    json.dump(vals, open(cache, "w"))
+    return vals["avg_rho"]
+
+
 def fig3_moving_convergence():
-    """Fig. 3: 1x2 second-order moving-mesh convergence:
+    """Fig. 3: 1x2 second-order moving-mesh convergence across LUNA++, LUNA, AREPO, and AREPO2:
     (a) 1D smooth simple wave L1(rho) vs Cells N (256..16384);
     (b) 3D nonlinear Yee isentropic vortex L1(rho) vs Cells N^3 (32^3..256^3)."""
     apply_style()
@@ -409,6 +432,26 @@ def fig3_moving_convergence():
         ys = np.array([o["L1"][i] for i in keep], float)
         ax1.loglog(ns, ys, color=col, ls=ls, marker=mk, ms=6.2, lw=2.0, markerfacecolor=mfc, label=lbl)
 
+    refs_1d = lad.references("/raven/u/uli/voronoi-cpp/build-1d/runs/refs")
+    arepo1_pts, arepo2_pts = [], []
+    for n_a in (256, 512, 1024, 2048, 4096):
+        for root_a in (f"{AREPO2_CONV}/1d/rows", CODES_ROWS):
+            if os.path.isfile(f"{root_a}/arepo_simple-wave_{n_a}.npy"):
+                sc = lad.measure(root_a, "arepo", "simple-wave", n_a, refs_1d)
+                if sc and sc["L1"][0] is not None:
+                    arepo1_pts.append((n_a, float(sc["L1"][0])))
+                    break
+        if os.path.isfile(f"{AREPO2_CONV}/1d/rows/arepo2_simple-wave_{n_a}.npy"):
+            sc2 = lad.measure(f"{AREPO2_CONV}/1d/rows", "arepo2", "simple-wave", n_a, refs_1d)
+            if sc2 and sc2["L1"][0] is not None:
+                arepo2_pts.append((n_a, float(sc2["L1"][0])))
+    if arepo1_pts:
+        ax1.loglog([p[0] for p in arepo1_pts], [p[1] for p in arepo1_pts],
+                   color=C_RED, ls="-.", marker="D", ms=5.8, lw=1.85, label="AREPO")
+    if arepo2_pts:
+        ax1.loglog([p[0] for p in arepo2_pts], [p[1] for p in arepo2_pts],
+                   color=C_PURPLE, ls=":", marker="P", ms=6.4, lw=1.9, markerfacecolor="none", mew=1.6, label="AREPO2")
+
     ns_ref = np.array([256.0, 16384.0])
     y0_ref = 7.0e-5
     ax1.loglog(ns_ref, y0_ref * (ns_ref / ns_ref[0]) ** -2, color=C_GRAY, ls=":", lw=1.5, label=r"slope $-2$")
@@ -422,7 +465,7 @@ def fig3_moving_convergence():
     decorate(ax1)
     ax1.minorticks_off()
     tag(ax1, "(a)", x=0.04, y=0.10, va="bottom")
-    legend(ax1, loc="upper right", fontsize=11.5)
+    legend(ax1, loc="upper right", fontsize=10.6)
 
     vr = load_vortex_rows()
     nx = np.array([32, 64, 128, 256], int)
@@ -435,11 +478,26 @@ def fig3_moving_convergence():
     ax2.loglog(nx, [vr["sta", int(n)][0] for n in nx],
                color=C_ORANGE, ls="--", marker="s", ms=6.2, lw=1.9, markerfacecolor="none", label="LUNA++ static")
     ax2.loglog(nx, [vr["mov", int(n)][0] for n in nx],
-               color=C_RED, ls="-.", marker="v", ms=6.0, lw=1.8, label="LUNA++ 1-flux naive")
+               color=C_BROWN, ls="-.", marker="v", ms=6.0, lw=1.8, label="LUNA++ 1-flux naive")
     ax2.loglog(nx, [vr["tp", int(n)][0] for n in nx],
                color=C_GREEN, ls="-", marker="D", ms=6.2, lw=2.0, label="LUNA++ 2-pass Heun")
     ax2.loglog(nx, [vr["onep", int(n)][0] for n in nx],
                color="#111111", ls=":", marker="^", ms=6.8, lw=2.1, markerfacecolor="none", mew=1.8, label="LUNA++ 1-pass ALE")
+
+    arepo_3d, arepo2_3d = [], []
+    for n3 in (32, 64, 128):
+        v1 = norm3d_vortex_avg_rho(f"{CODES_3D_OUT}/arepo_vortex_{n3}.npy", n3)
+        if v1 is not None:
+            arepo_3d.append((n3, v1))
+        v2 = norm3d_vortex_avg_rho(f"{AREPO2_CONV}/3d/out/arepo2_vortex_{n3}.npy", n3)
+        if v2 is not None:
+            arepo2_3d.append((n3, v2))
+    if arepo_3d:
+        ax2.loglog([p[0] for p in arepo_3d], [p[1] for p in arepo_3d],
+                   color=C_RED, ls="-.", marker="X", ms=6.0, lw=1.85, label="AREPO")
+    if arepo2_3d:
+        ax2.loglog([p[0] for p in arepo2_3d], [p[1] for p in arepo2_3d],
+                   color=C_PURPLE, ls=":", marker="P", ms=6.4, lw=1.9, markerfacecolor="none", mew=1.6, label="AREPO2")
 
     nx_ref = np.array([32.0, 256.0])
     ax2.loglog(nx_ref, 5.2e-3 * (nx_ref / 32.0) ** -2, color=C_GRAY, ls=":", lw=1.5)
@@ -457,8 +515,11 @@ def fig3_moving_convergence():
     ax2.minorticks_off()
     tag(ax2, "(b)", x=0.04, y=0.08, va="bottom")
     h2, l2_lbl = ax2.get_legend_handles_labels()
-    legend(ax2, handles=[h2[4], h2[3], h2[2], h2[1]], labels=[l2_lbl[4], l2_lbl[3], l2_lbl[2], l2_lbl[1]],
-           loc="upper right", fontsize=11.0)
+    h2_map = dict(zip(l2_lbl, h2))
+    want_b = [k for k in ("LUNA++ 1-pass ALE", "LUNA++ 2-pass Heun", "LUNA++ 1-flux naive",
+                          "LUNA++ static", "AREPO", "AREPO2") if k in h2_map]
+    legend(ax2, handles=[h2_map[k] for k in want_b], labels=want_b,
+           loc="upper right", fontsize=10.2)
 
     save_both(fig, "fig3_moving_convergence_1pass_2pass")
 
