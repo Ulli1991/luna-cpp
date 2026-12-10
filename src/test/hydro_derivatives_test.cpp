@@ -1505,6 +1505,16 @@ void moving_test(Check& check, const std::string& name, int nx, int steps, doubl
     PointsD xd("x", n);
     Kokkos::deep_copy(xd, x0);
     Mesh mesh(Exec{}, box);
+    // The 3D default fast_layout enables float_centroids and scalar_areas; moving-mesh derivatives linearise the
+    // unrounded double face centroids and 3-vector areas.
+    if constexpr (DD == 3) {
+        voronoi::Layout layout = F::no_resort(mesh.layout());
+        layout.owner_bit = true;
+        layout.float_centroids = false;
+        layout.scalar_areas = false;
+        layout.tangent_centroids = false;
+        mesh.set_layout(layout);
+    }
     mesh.update(xd);
     mesh.update_cells();
     F fv(Exec{}, mesh, gas, order, hydro::Update::per_face, hydro::Limiter::face_centroid, hydro::Motion::moving);
@@ -1695,8 +1705,8 @@ void tests_moving_3d(Check& check) {
     moving_test<FV>(check, "3D moving HLLC", 10, 1, 1e-8, 0.01);
     moving_test<FVHLL>(check, "3D moving HLL", 10, 1, 1e-8, 0.01);
     moving_test<FV>(check, "3D moving HLLC", 10, 3, -1);
-    moving_test<FV>(check, "3D moving order 1 HLLC", 10, 1, 1e-5, 1e-4, 1, true);
-    moving_test<FVHLL>(check, "3D moving order 1 HLL", 10, 1, 1e-5, 1e-4, 1, true);
+    moving_test<FV>(check, "3D moving order 1 HLLC", 10, 1, 1e-5, 1e-5, 1, true);
+    moving_test<FVHLL>(check, "3D moving order 1 HLL", 10, 1, 1e-5, 1e-5, 1, true);
     moving_test<FV>(check, "3D moving order 1 HLLC", 10, 3, -1, 1.0, 1);
 }
 

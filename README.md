@@ -2,8 +2,6 @@
 
 Moving-mesh hydrodynamics on GPUs. luna-cpp solves the Euler equations with finite volumes on the exact Voronoi meshes of [voronoi-cpp](https://github.com/Ulli1991/voronoi-cpp), whose latest `main` the build fetches. The mesh can stay fixed, or move with the gas so that cells follow the flow. It is written in Kokkos C++ and runs on CUDA (tested on an A100 40 GB), with OpenMP and Serial builds of the same code for checks. Every result is measured against LUNA, a static-grid GPU code, as the yardstick.
 
-![Control flow of a run](docs/figures/flow_step.png)
-
 One run from start to finish. Each step takes a time step, then advances the gas on a static mesh, or on a moving one with fluxes on the old and the new mesh. The green boxes are calls into voronoi-cpp.
 
 BSD 3-Clause, see [LICENSE](LICENSE).
@@ -67,7 +65,6 @@ Elsewhere, point `CMAKE_PREFIX_PATH` at a Kokkos installation with the backend y
 - `-DLUNA_DERIVATIVE_EXAMPLES=ON` builds the derivative examples `sod_theta` and `rollout` (`src/examples/`).
 - `-DLUNA_BIT_EXACT=ON` turns off FMA contraction (`-fmad=false` on the device, `-ffp-contract=off` on the host). The fixed grid then gives LUNA's bits, and `grid_test` checks them bit for bit. Off by default, because contraction is faster; the grid then agrees with LUNA to rounding.
 
-
 ## Running
 
 ```text
@@ -123,81 +120,53 @@ All 1D figures are density at the final time, at the resolution named, with zoom
 
 ### Sod shock tube
 
-![Sod density](docs/figures/sod.png)
-
 The standard Riemann problem: a rarefaction, a contact and a shock, N = 512. The moving mesh has the sharpest contact, and 2.5 times LUNA's error at the tail of the rarefaction (x = 0.48). Static lies on LUNA.
 
 ### Shu-Osher
-
-![Shu-Osher density](docs/figures/shu_osher.png)
 
 A Mach 3 shock running into a sine wave in density, which it compresses into short waves behind it, N = 1024 on LUNA's domain. Moving keeps the left wall at the fixed inflow state and adds cells there as gas enters, 1508 at the end; static and LUNA use a zero-flux wall. Moving resolves the short waves at least as well as LUNA.
 
 ### Woodward-Colella
 
-![Woodward-Colella density](docs/figures/woodward_colella.png)
-
 Two blast waves between reflecting walls that collide, N = 2048. Moving holds the contacts and shocks in far fewer cells than LUNA, with one overshoot at x = 0.765.
 
 ### Convergence
-
-![Field L1 by N](docs/figures/convergence_1d.png)
 
 The error of the reconstructed field against resolution on the three tests. Moving is ahead of LUNA in density on Sod (2 to 13 % behind in pressure), at or below LUNA on Shu-Osher up to 2¹⁷ cells, and ahead on Woodward-Colella, where its density error stalls near 3.4e-4.
 
 ### Cost to reach an error
 
-![GPU time against field L1](docs/figures/time_to_target_1d.png)
-
 GPU seconds needed to reach a given error. LUNA wins Sod and Shu-Osher, by 7 to 16 times on Shu-Osher, where the moving mesh takes 7.5 times the steps and ends with 1.47 times the cells. Woodward-Colella is close, and only the moving mesh reaches a density error of 1e-3 in the ladder.
 
 ### Titarev-Toro
-
-![Titarev-Toro density](docs/figures/titarev_toro.png)
 
 A shock running into a high-frequency entropy wave, whose short waves are hard to keep behind the shock. Moving, static and LUNA all follow the high-resolution LUNA and AthenaK references through the waves and at the shock.
 
 ### Toro test 5
 
-![Toro 5 density](docs/figures/toro_5.png)
-
 Two shocks with a strong contact between them that barely moves. The moving mesh holds the contact in about two cells, where LUNA and static smear it over about ten.
 
 ### Toro test 2: near vacuum
-
-![Toro 2 density](docs/figures/toro_2.png)
 
 Two rarefactions running apart leave gas close to vacuum in the middle. All three follow the exact fans; the moving mesh, run on a wide line because its walls cannot yet let gas leave ([#14](https://github.com/Ulli1991/luna-cpp/issues/14)), has few cells left in the near-vacuum middle and misses its depth by a similar amount as the others.
 
 ### LeBlanc
 
-![LeBlanc density](docs/figures/leblanc.png)
-
 An extreme shock tube, with a pressure ratio of 10⁹ across the start. Moving, static and LUNA are close to each other everywhere, and all three put the final shock slightly ahead of the exact one, a known difficulty of this test.
 
 ### Noh
-
-![Noh density](docs/figures/noh.png)
 
 Gas streaming into a wall builds a shock that moves back out, with a well-known dip in density at the wall, N = 1024. The moving mesh avoids most of the dip. It runs at its default time step since the wall entered AREPO's rule as the end cell's mirror ([#27](https://github.com/Ulli1991/luna-cpp/issues/27)); before, cold gas into the wall allowed one step of the whole run. Behind the shock it keeps a cell-to-cell density pattern of about 3e-4 of the density at every N, which nothing in the cells' frame damps, so its error stops falling near 2.5e-4 (N = 32768 on): level with LUNA at 512, twice LUNA's at 4096, 20 times at 131072.
 
 ### Sound wave
 
-![Sound wave density](docs/figures/sound_right.png)
-
 A small sound wave travelling once across a periodic line, the cleanest test of order on smooth flow. Static, LUNA and the moving mesh are second order. The moving mesh's error is smooth, about twice static's where the limiter clips the crest and the trough, and falls with N to 2e-8 of the amplitude at N = 65536; at 131072 it turns up to 1.4e-7, the rounding floor, as LUNA's does (6e-8; static 2e-8). Until November 2026 the moving error was noise from cell to cell that grew with N: the face velocities came from the point velocities while the volumes came from the rounded positions, and the two disagreed by rounding at every step ([#23](https://github.com/Ulli1991/luna-cpp/issues/23)). The faces now move exactly as the grid points do.
 
 ### Super-hard tube
 
-![Super-hard tube at t = 0.1](docs/figures/super_tube_t01.png)
-
-![Super-hard tube at t = 2](docs/figures/super_tube_t2.png)
-
 Our own test that puts the hard parts of the other 1D tests on one line: a quiet region, smooth waves, a standing and a moving density peak, a sonic-point rarefaction, a jump with a pressure ratio of 10⁹, a slow shock, colliding streams, a near-vacuum gap and a double blast against a reflecting wall, with an open wall on the left. At t = 0.1 the stages have not met yet and most have an exact solution; by t = 2 the blast's reflections have swept through all of them. Shown are LUNA, static and moving at N = 4096 against the exact solution and LUNA's own run at 2²⁰ cells. Our static mesh matches LUNA in every stage; the moving mesh is ahead in every stage at t = 0.1 except the smooth waves (2.7 % behind) and the sonic rarefaction (level), and holds the peaks and the front of the blast in far fewer cells at t = 2. The moving mesh reaches t = 2 since a point whose cell is lopsided, its generator beyond 0.75 r of the centroid, moves with the gas velocity at the generator ([#25](https://github.com/Ulli1991/luna-cpp/issues/25)): at N = 4096 its density error over all stages is 1.15 against static's 2.66. The setup is in research_notes/luna-cpp/research_notes/super_tube_2026-11-10.md, the problem is `super-tube` in `problems_1d.hpp`.
 
 **Against AREPO and GIZMO.** The same tube in AREPO (master e6227faf, moving Voronoi mesh) and GIZMO (`gpu_kokkos_unified` 7fe8985, MFM and MFV), from the same cell averages, at t = 0.1. The plot shows the L1 error per stage against the exact solution (stages A to G) or LUNA at 2²⁰ cells (S, H).
-
-![Super-hard tube against AREPO and GIZMO at t = 0.1](docs/figures/super_tube_codes_t01.png)
 
 | code, L1 of ρ / v / P over all stages | N = 4096 | N = 32768 |
 |---|---|---|
@@ -216,35 +185,17 @@ Version 2 (`super-tube-v2`, research_notes/luna-cpp/research_notes/super_tube_v2
 - Noh's cold colliding streams;
 - a true vacuum.
 
-![Super-hard tube v2 at t = 0.1](docs/figures/super_tube_v2_t01.png)
-
-![Super-hard tube v2 at t = 4](docs/figures/super_tube_v2_t4.png)
-
 The whole v2 tube at N = 4096: LUNA (floors on), static and moving against the exact solution (t = 0.1) and LUNA's run at 2²⁰ cells, with zooms below. Moving is the tube without the Mach 10⁴ stream, drawn where the two are the same. At t = 4 it stalled at t = 0.81 (#30). Below, the same at N = 32768, where it stalled at t = 0.65 (#30).
-
-![Super-hard tube v2 at t = 0.1, N = 32768](docs/figures/super_tube_v2_t01_32768.png)
-
-![Super-hard tube v2 at t = 4, N = 32768](docs/figures/super_tube_v2_t4_32768.png)
 
 At t = 0.1 the moving mesh is level with static or ahead in every stage except the Mach 10⁴ stream. It cannot run that stream at all: cells cannot leave through the wall ([#14](https://github.com/Ulli1991/luna-cpp/issues/14)), and the resulting NaN state is reported as reaching the end ([#29](https://github.com/Ulli1991/luna-cpp/issues/29)). Without that stream it stalls at t = 0.81 (N = 4096) and t = 0.65 (N = 32768), when the 10⁻⁶ slab, squeezed between two shocks, takes all its points into a layer about 10⁻⁶ wide ([#30](https://github.com/Ulli1991/luna-cpp/issues/30)). LUNA reaches t = 4 with its positivity floors on (`preserve_face_states`, off by default). Without them its pressure goes negative in the Noh stage after t ≈ 0.32 at N = 4096 and 32768. LUNA at 2²⁰ serves as the reference, and our static mesh at 2¹⁹ lies within 3.5·10⁻² of it in every stage.
 
 Density in three of the new stages at t = 0.1 (top) and t = 4 (bottom), at N = 4096 (left) and 32768 (right): the 10⁶ density jump, Noh's colliding streams and the true vacuum. The other stages are in `docs/figures/super_tube_v2_*.png`.
 
-![Super-hard tube v2: the 10⁶ density jump](docs/figures/super_tube_v2_L.png)
-
-![Super-hard tube v2: Noh's colliding streams](docs/figures/super_tube_v2_N.png)
-
-![Super-hard tube v2: the true vacuum](docs/figures/super_tube_v2_V.png)
-
 ### Stage L alone
-
-![Stage L alone: L1 against resolution](docs/figures/stage_l_convergence.png)
 
 The tube v2's 10⁶ density jump on its own, with density ratios of 10³, 10⁶ and 10⁹: one Riemann problem on a line wide enough that no wave reaches its open walls, so it has an exact solution up to t = 4 (`stage-l-3`, `-6`, `-9` in `problems_1d.hpp`). Shown is the density error against the exact solution at t = 0.1 and 4, for N = 1024 to 32768. LUNA with its floors on and our static mesh agree to the digits shown, and all converge at first order. The moving mesh reaches t = 4 at 10³ and 10⁶, and is 1.2 to 1.7 times better than static at 10⁶. At 10⁹ it stops: at N = 1024 the near-vacuum gas at the open wall blows up by t = 0.015, and from 2048 on that gas reaches the wall at t ≈ 3.7 ([#14](https://github.com/Ulli1991/luna-cpp/issues/14)). On its own the stage does not pile up its points. The tube's stall ([#30](https://github.com/Ulli1991/luna-cpp/issues/30)) needs the 10⁻⁶ slab squeezed between two shocks, which a reduced case holds (CTest `hydro1d_issue30`, disabled until #30 is fixed). Setup, data and the diagnosis are in research_notes/luna-cpp/research_notes/stage_l_2026-11-19.md.
 
 ### All 30 tests against resolution
-
-![1D ladder](docs/figures/ladder_1d.png)
 
 The density error against the number of cells for every 1D test, with the order at the bottom of each panel (S static, L LUNA, M moving, W moving on a wide line). Static and LUNA agree everywhere. The moving mesh is ahead on most shock tests, often by an order of magnitude, behind on Noh, and second order on the sound waves; on the entropy wave, which the moving points carry exactly, it stays at rounding, below 1e-7.
 
@@ -252,25 +203,17 @@ The density error against the number of cells for every 1D test, with the order 
 
 ### Kelvin-Helmholtz instability
 
-![Kelvin-Helmholtz, moving against LUNA](docs/figures/kh_2d_evolution.png)
-
 Two shearing layers whose interface rolls up into billows (McNally, Lyra & Passy 2012), at t = 0, 1, 2.5, 4 and 5, moving mesh against LUNA, both N = 2048. They agree up to the first roll-up. Past t = 2.5 secondary instabilities set in earlier on the moving billows; neither run is converged there.
 
 ### The moving mesh inside a billow
-
-![Kelvin-Helmholtz Voronoi mesh](docs/figures/kh_2d_mesh.png)
 
 The moving mesh at t = 4 (N = 512): the whole box and three nested zooms into one billow, with the exact Voronoi cells drawn over the density. Cells stretch and gather along the rolled-up layers.
 
 ### Density against LUNA
 
-![Kelvin-Helmholtz density](docs/figures/kh_2d_density.png)
-
 Density at t = 1.0, 1.5, 2.5 and 3.0 for LUNA, static and moving (N = 2048), with the differences from LUNA. Static stays close to LUNA throughout (mean difference 4e-8 at t = 1 to 6e-4 at t = 3). The moving billows stop matching after t = 1.5 (0.012 at t = 2.5).
 
 ### Growth of the instability
-
-![2D Kelvin-Helmholtz](docs/figures/kh_2d.png)
 
 The error of the instability's growth against the published reference curve, for N² cells. LUNA and static lead at the same N, and LUNA in GPU time. Moving with a single flux at the half step (removed) stalled near 4e-4; the moving step on both meshes recovers.
 
@@ -278,31 +221,21 @@ The error of the instability's growth against the published reference curve, for
 
 ### Yee vortex
 
-![3D Yee vortex](docs/figures/vortex_3d.png)
-
 A smooth isentropic vortex carried for ten time units, the standard test of order on smooth flow. With a single flux at the half step (removed) the moving mesh was first order; on both meshes (2-pass RK2) and with the 1-pass ALE step (`grad16`, avg $L_1(\rho)$ 2.98e-3 → 4.42e-4 → 9.73e-5 → 3.40e-5) it reaches order 2.2, then 1.5, close to static.
 
 ### Sedov blast
-
-![Sedov 3D](docs/figures/sedov_3d.png)
 
 A point explosion (1e51 erg, n = 1 cm⁻³, 50 pc box, 1e4 yr). It tests shock capturing and the moving mesh's response to strong expansion, but cannot rank schemes: every code converges below first order (0.66 LUNA, 0.78 moving). Left, density in shells at 128³; right, error against resolution. These moving runs used a single flux at the half step, removed since.
 
 ### Sedov at 256³ against LUNA
 
-![Sedov 3D at 256, shock](docs/figures/sedov3d_shock.png)
-
 Shock radius, density profiles at five times and the column density, against LUNA and the Sedov-Taylor solution. The two codes agree to 0.2 % on average, with up to 9 % of the peak at the shock. Both peaks sit below Sedov-Taylor because 256³ is coarse.
 
 ### Radial profiles
 
-![Sedov 3D at 256, radial profiles](docs/figures/sedov3d_radial.png)
-
 Density, velocity, pressure and temperature at 1e4 yr. The moving mesh follows Sedov-Taylor down to a density of 10⁻³ in the evacuated centre, where both fixed grids level off near 10⁻².
 
 ### The mesh at the shell
-
-![Sedov 3D at 256, mesh at the shell](docs/figures/sedov3d_mesh.png)
 
 A slice through the 3D mesh at 1e4 yr. The moving cells gather in the shell and open up behind it; the static mesh stays uniform.
 
@@ -329,13 +262,9 @@ Per cell that is 1944 B moving (2-pass) and 1199 B static in FP64, 1852 B (2-pas
 
 ### Against resolution
 
-![Throughput against resolution](docs/figures/throughput_scaling.png)
-
 The table above as a plot: FP64 solid, the default `grad16` dashed, 1-pass ALE dash-dot; peak memory below, the A100's 40 GiB dotted. Below 64³ the fixed cost per step dominates. Drawn by `scripts/make_figures.py throughput_scaling`.
 
 ### Precision options
-
-![Throughput by precision](docs/figures/throughput_precision.png)
 
 Each precision option of the static and the moving step against size, in the same job as the table above, with LUNA FP64 for scale. Against double (FP64):
 
@@ -352,8 +281,6 @@ Each precision option of the static and the moving step against size, in the sam
 None of ours is FP32 throughout. `grad32` leaves the error against exact solutions unchanged to four digits on every test checked, and so does `grad16` (92 B/cell less than double moving, 92 B/cell static). `single` (float gradients, fluxes and Riemann solve, double geometry) is about 10 % faster than `grad16` with the same Sedov, vortex and 1e-3 sound-wave errors, but a sound wave of amplitude 1e-6 is lost in its rounding; it stays an option (docs/measurements.md).
 
 ### 1D, 2D and 3D
-
-![Throughput in 1D, 2D and 3D](docs/figures/throughput_dimensions.png)
 
 The same blast in each dimension. At the largest size the static hydro runs 2.66, 0.67 and 0.15 G cell updates/s against LUNA's 2.96, 1.46 and 0.95: level in 1D, LUNA 2.2 times ahead in 2D and 6.4 times in 3D, roughly in line with the number of faces per cell. Our 1D is faster than LUNA up to 4M cells.
 
@@ -377,7 +304,6 @@ OMP_NUM_THREADS=1 ctest --test-dir build-omp
 ```
 
 CI (`.github/workflows/checks.yml`) runs clang-tidy (ordinary build) and the CPU tests (ordinary and sanitizer builds) against a pinned Serial Kokkos 5.0.2 and voronoi-cpp's current `main`, on every push and pull request and daily, so a voronoi-cpp change that breaks luna-cpp shows within a day; the log names the commits built with. It does not run GPU jobs.
-
 
 ## Limitations
 
@@ -409,3 +335,38 @@ More ideas, each with a first test: [docs/ideas.md](docs/ideas.md).
 - `cmake/voronoi.cmake`: where voronoi-cpp comes from (fetched `main`, a commit, or a local checkout); `cmake/build_info.cmake`: the commits each build records.
 - `scripts/`: run scripts for the A100, figure scripts (`make_figures.py`, LUNA's `figstyle.py`), lint.
 - `docs/`: figures, `design.md`, `measurements.md`, `ideas.md`.
+- `code_paper_figs/`: figures for the moving-mesh & automatic-differentiation companion paper (`scripts/make_code_paper_figs.py`).
+
+## Code paper figures
+
+![Figure 1: Multi-code 1D shock-tube suite](code_paper_figs/fig1_multicode_shocks.png)
+
+**Figure 1.** Classical 1D shock-tube benchmarks comparing `luna-cpp` (moving and static meshes) against `LUNA`, `AREPO`, `GIZMO` MFM, and exact Riemann / `AthenaK` PPMX reference solutions across density $\rho$, velocity $v_x$, and pressure $P$: **(a)–(c)** Sod ($N = 512$), **(d)–(f)** Shu–Osher ($N = 1024$), and **(g)–(i)** Woodward–Colella interacting blast waves ($N = 2048$).
+
+![Figure 2: Titarev–Toro and LeBlanc moving-mesh benchmarks](code_paper_figs/fig2_titarev_toro_leblanc.png)
+
+**Figure 2.** Extreme Lagrangian moving-mesh advantage in 1D: **(a)** post-shock high-frequency entropy wave train in the Titarev–Toro test ($N = 2048$) against `AthenaK` PPMX ($N = 65\,536$); **(b)** Titarev–Toro $L_1(\rho)$ convergence across codes; **(c)** full LeBlanc shock tube ($10^9$ thermal-energy ratio, $N = 1024$) and **(d)** zoom around the contact and shock front.
+
+![Figure 3: Single-pass vs two-pass moving-mesh second-order convergence](code_paper_figs/fig3_moving_convergence_1pass_2pass.png)
+
+**Figure 3.** Second-order $\mathcal{O}(N^{-2})$ moving-mesh convergence: **(a)** 1D smooth nonlinear simple wave $L_1(\rho)$ from $N = 256$ to $16\,384$; **(b)** 3D nonlinear Yee isentropic vortex $L_1(\rho)$ from $32^3$ to $256^3$, showing that the single-pass midpoint ALE scheme (`passes=1`, reusing `OldFace` geometry) matches two-pass Heun (`passes=2`) at second order while naive single-flux evaluation degrades to first order.
+
+![Figure 4: 2D Kelvin–Helmholtz instability roll-up and growth rate](code_paper_figs/fig4_kh_growth.png)
+
+**Figure 4.** 2D moving-Voronoi Kelvin–Helmholtz instability (McNally et al. 2012): **(a)** density field at $t = 2.5$ ($2048^2$ moving Voronoi cells); **(b)** zoomed billow at $t = 1.5$ ($1024^2$) preserving sharp Lagrangian contacts without secondary numerical billows; **(c)** mode-amplitude growth-curve error $\max\,|e(t)|$ versus resolution $N$.
+
+![Figure 5: 3D Sedov–Taylor blast wave on a moving Voronoi mesh](code_paper_figs/fig5_sedov_3d.png)
+
+**Figure 5.** 3D Sedov–Taylor point-explosion blast wave ($E_0 = 10^{51}\text{ erg}$, $n_0 = 1\text{ cm}^{-3}$, $256^3$ cells at $t = 10^4\text{ yr}$): **(a)** exact $z = 25\text{ pc}$ planar cross-section of the 3D moving Voronoi mesh (1-pass ALE); **(b)–(d)** spherically binned radial number density $n(r)$, radial velocity $v_r(r)$, and pressure $P(r)$ comparing 1-pass ALE, 2-pass Heun, static Voronoi, `LUNA`, and the exact self-similar Sedov–Taylor solution.
+
+![Figure 6: 1D, 2D, and 3D GPU throughput, memory, and derivative scaling](code_paper_figs/fig6_roofline_scaling.png)
+
+**Figure 6.** Single-GPU NVIDIA A100-SXM4-40GB performance and memory scaling: **(a)** 1D and 2D cell-update throughput across `luna-cpp` (static and moving Voronoi) and `LUNA`; **(b)** 3D cell-update throughput comparing fixed-grid CUDA, `LUNA` Pallas, static Voronoi, 1-pass ALE (`131 Mcell/s` at $256^3$), and 2-pass Heun (`115 Mcell/s` at $256^3$); **(c)** 3D peak GPU memory footprint up to $512^3$; **(d)** continuous forward, tangent (JVP), and reverse-mode adjoint (VJP) throughput scaling across 2D and 3D moving Voronoi meshes.
+
+![Figure 7: Differentiable 2D moving-Voronoi Kelvin–Helmholtz twin seed inversion](code_paper_figs/fig7_autodiff_kh_twin.png)
+
+**Figure 7.** Reverse-mode adjoint initial-condition inversion of 10 Fourier transverse-velocity seed modes through a deforming, flipping 2D Voronoi mesh ($T = 20\,t_g$, $3\,300$ Delaunay flips per rollout, $\|g_{\rm adj} - g_{\rm tan}\|/\|g\| = 2.7 \times 10^{-14}$): **(a)** truth and **(b)** adjoint-recovered evolved moving-Voronoi density fields; **(c)** mid-plane initial seed velocity $v_y(x, \frac{1}{2})$ against truth and static/`LUNA` inversions; **(d)** relative initial-condition error $\|v_y - v_y^*\| / \|v_y^*\|$ reaching $1.6 \times 10^{-7}$ across cold starts.
+
+![Figure 8: 3D supersonic field-level inference on a moving Voronoi mesh](code_paper_figs/fig8_autodiff_field_inference.png)
+
+**Figure 8.** 3D supersonic ($\mathcal{M} = 3.5$) field-level inference optimizing $3 \times N^3$ initial velocity controls through 230 moving-Voronoi steps and $1.4 \times 10^6$ ($32^3$) to $1.53 \times 10^7$ ($64^3$) 3D Delaunay flips per rollout via Revolve-checkpointed reverse-mode adjoints ($|\mathrm{d}L_{\rm adj} - \mathrm{d}L_{\rm tan}|/|\mathrm{d}L| = 1.7 \times 10^{-15}$): **(a)** unoptimized $\mathcal{M} = 3.5$ column density at $t_{\rm end}$; **(b)** target column density; **(c)** adjoint-optimized moving-Voronoi column density overlaid with a mid-plane Voronoi mesh slice; **(d)** column-density MSE convergence across $32^3$ and $64^3$ moving and static Voronoi meshes.

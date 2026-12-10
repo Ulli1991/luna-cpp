@@ -3689,6 +3689,8 @@ public:
                       "derivatives of a step: double flux rows, Riemann solve and geometry");
         if (motion_ != Motion::moving || update_ != Update::per_face)
             throw std::logic_error(std::string("hydro::FiniteVolume::") + what + ": a moving mesh, the per-face loop");
+        if (order_ == 1 && passes_ != 2)
+            throw std::logic_error(std::string("hydro::FiniteVolume::") + what + ": order-1 moving derivatives require passes() == 2");
         if constexpr (D == 3) {  // the work arrays are by cell: a re-sort between the passes would mix them
             if (mesh_ && mesh_->layout().resorts())
                 throw std::logic_error(std::string("hydro::FiniteVolume::") + what + ": a layout without re-sorting (no_resort())");
@@ -4058,7 +4060,6 @@ public:
     void step_moving_tangent_1(double dt, const Cells& dq, const Points& dx, const Derivative& geometry, bool steps_fixed) {
         (void)positions();
         refresh();
-        const Gas gas = gas_;
         const Limiter limiter = limiter_;
         const exact_predicates::BoxN<D> box = mesh_->sides();
         const auto x = x_;
