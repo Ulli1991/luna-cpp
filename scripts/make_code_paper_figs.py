@@ -64,6 +64,8 @@ CODES_ROWS = "/ptmp/uli/luna-cpp-codes-suite/runs/1d/rows"
 CODES_3D_OUT = "/ptmp/uli/luna-cpp-codes-suite/runs/3d/out"
 AREPO2_CONV = "/ptmp/uli/luna-cpp-paper/arepo2_conv"
 GIZMO_EQ_ROWS = "/ptmp/uli/luna-cpp-paper/gizmo_1d_eqmass/rows"
+VORTEX3D_CLEAN_OUT = "/ptmp/uli/luna-cpp-paper/vortex3d_clean/out"
+L1_1D_CACHE = "/ptmp/uli/luna-cpp-paper/l1_1d_cache.json"
 VORTEX_LOGS = f"{VOR_RUNS}/build-1ddiag/logs"
 VORTEX_ONEPASS = os.path.join(REPO, "docs", "data", "vortex_3d_onepass_33640877.txt")
 KH_TABLE = f"{VOR_RUNS}/build-2d/runs/kh_table.md"
@@ -87,6 +89,7 @@ C_PURPLE = "#9467bd"  # GIZMO MFM
 C_BROWN = "#8c564b"   # GIZMO MFV
 C_CYAN = "#17becf"    # OpenGadget-3 (WC4 SPH)
 C_PINK = "#e377c2"    # AthenaK
+C_AREPO2 = "#c51b7d"  # AREPO2
 C_GRAY = "0.35"
 
 KPC, MSUN, YEAR, PC, MP = 3.08568e21, 1.98892e33, 3.15576e7, 3.08568e18, 1.67262e-24
@@ -116,6 +119,30 @@ def load_1d_run(root, series, problem, n):
     path = f"{root}/{series}_{problem}_{n}{ext}"
     a, b, W = lad.cells(path, problem)
     return 0.5 * (a + b), W[0], W[1], W[2]
+
+
+def measure_1d_l1_rho(root, series, problem, n, refs_1d):
+    path = f"{root}/{series}_{problem}_{n}.npy"
+    if not os.path.isfile(path):
+        return None
+    cache = {}
+    if os.path.isfile(L1_1D_CACHE):
+        try:
+            cache = json.load(open(L1_1D_CACHE))
+        except Exception:
+            cache = {}
+    mt = os.path.getmtime(path)
+    entry = cache.get(path)
+    if entry and entry.get("mtime") == mt:
+        return entry.get("l1_rho")
+    sc = lad.measure(root, series, problem, n, refs_1d)
+    val = float(sc["L1"][0]) if (sc and sc["L1"][0] is not None) else None
+    cache[path] = {"mtime": mt, "l1_rho": val}
+    try:
+        json.dump(cache, open(L1_1D_CACHE, "w"))
+    except Exception:
+        pass
+    return val
 
 
 def reference_file(rel):
@@ -215,34 +242,37 @@ def fig1_multicode_shocks():
 
 def fig2_titarev_toro_leblanc():
     """Fig. 2: 1x4 single-row page-wide Lagrangian moving-mesh advantage in 1D:
-    (a) post-shock high-frequency entropy wave train in Titarev–Toro (2048) against AthenaK PPMX & LUNA (65536);
-    (b) Titarev–Toro L1(rho) convergence across codes (512, 1024, 2048, 4096, 8192, 16384);
-    (c) full LeBlanc shock tube (10^9 thermal-energy ratio, 1024);
-    (d) zoom around the LeBlanc contact and shock front — with ALL codes' legend ONLY in panel (d)!"""
+    (a) post-shock high-frequency entropy wave train in Titarev–Toro (16384 across ALL codes vs AthenaK PPMX 65536);
+    (b) Titarev–Toro L1(rho) convergence across ALL codes (512, 1024, 2048, 4096, 8192, 16384);
+    (c) full LeBlanc shock tube (10^9 thermal-energy ratio, 16384 across ALL codes);
+    (d) zoom around the LeBlanc contact and shock front (16384 across ALL codes) — legend ONLY in panel (d)."""
     apply_style()
     fig, (ax_tt, ax_ttc, ax_lbf, ax_lbz) = plt.subplots(1, 4, figsize=(24.0, 5.1), layout="constrained")
 
-    # --- (a) Titarev–Toro post-shock wave train (2048 vs converged 65536 reference) ---
+    ticks_tt = [512, 1024, 2048, 4096, 8192, 16384]
+    mfv_eq_complete = all(
+        os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfv-eq_titarev-toro_{n_c}.npy") for n_c in ticks_tt
+    )
+    mfv_tt_root = GIZMO_EQ_ROWS if mfv_eq_complete else CODES_ROWS
+    mfv_tt_ser = "gizmo-mfv-eq" if mfv_eq_complete else "gizmo-mfv-gku"
+
+    # --- (a) Titarev–Toro post-shock wave train (16384 for ALL codes vs AthenaK 65536 reference) ---
     w_tt = (-2.2, 0.2)
     ak_tt = reference_file("athenak/titarev_toro/tt_ppmx_rk4_65536.npz")["ref_rho"]
     x_ak_tt = -5.0 + (np.arange(ak_tt.size) + 0.5) * 10.0 / ak_tt.size
     m_ak = (x_ak_tt >= w_tt[0] - 0.05) & (x_ak_tt <= w_tt[1] + 0.05)
-    ax_tt.plot(x_ak_tt[m_ak], ak_tt[m_ak], color="0.15", lw=2.0, ls="-", zorder=1.6)
+    ax_tt.plot(x_ak_tt[m_ak], ak_tt[m_ak], color="0.15", lw=1.95, ls="-", zorder=1.6)
 
-    tt_curves = [
-        (LAD_RUNS, "luna-mc", 65536, C_BLUE, ":", 1.65, 1.8),
-    ]
-    if os.path.isfile(f"{GIZMO_EQ_ROWS}/opengadget3-wc4_titarev-toro_2048.npy"):
-        tt_curves.append((GIZMO_EQ_ROWS, "opengadget3-wc4", 2048, C_CYAN, ":", 1.45, 1.9))
-    if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfv-eq_titarev-toro_2048.npy"):
-        tt_curves.append((GIZMO_EQ_ROWS, "gizmo-mfv-eq", 2048, C_BROWN, "--", 1.45, 2.0))
-    giz_tt_root = GIZMO_EQ_ROWS if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfm-eq_titarev-toro_2048.npy") else CODES_ROWS
-    giz_tt_ser = "gizmo-mfm-eq" if giz_tt_root == GIZMO_EQ_ROWS else "gizmo-mfm-gku"
+    tt_curves = []
+    if os.path.isfile(f"{GIZMO_EQ_ROWS}/opengadget3-wc4_titarev-toro_16384.npy"):
+        tt_curves.append((GIZMO_EQ_ROWS, "opengadget3-wc4", 16384, C_CYAN, ":", 1.45, 1.9))
     tt_curves.extend([
-        (giz_tt_root, giz_tt_ser, 2048, C_PURPLE, ":", 1.6, 2.2),
-        (CODES_ROWS, "arepo-wide", 2048, C_RED, "-.", 1.55, 2.4),
-        (LAD_RUNS, "static", 2048, C_ORANGE, "--", 1.85, 2.7),
-        (LAD_RUNS, "moving", 2048, C_GREEN, "-", 1.95, 3.0),
+        (mfv_tt_root, mfv_tt_ser, 16384, C_BROWN, "--", 1.45, 2.05),
+        (CODES_ROWS, "gizmo-mfm-gku", 16384, C_PURPLE, ":", 1.6, 2.2),
+        (CODES_ROWS, "arepo-wide", 16384, C_RED, "-.", 1.55, 2.4),
+        (LAD_RUNS, "luna-mc", 16384, C_BLUE, "-", 1.65, 2.55),
+        (LAD_RUNS, "static", 16384, C_ORANGE, "--", 1.75, 2.75),
+        (LAD_RUNS, "moving", 16384, C_GREEN, "-", 1.95, 3.0),
     ])
     for root, ser, n_tt, col, ls, lw, zo in tt_curves:
         x, rho, *_ = load_1d_run(root, ser, "titarev-toro", n_tt)
@@ -256,25 +286,8 @@ def fig2_titarev_toro_leblanc():
     decorate(ax_tt)
     tag(ax_tt, "(a)", x=0.04, y=0.94)
 
-    # --- (b) Titarev–Toro L1(rho) vs power-of-two N (512..16384) ---
-    suite_json = json.load(open("/ptmp/uli/luna-cpp-codes-suite/runs/score/1d/suite1d.json"))
-    by_ser = defaultdict(list)
-    for r in suite_json:
-        if r["problem"] == "titarev-toro" and r.get("reached", 1) and r["L1"][0] is not None:
-            by_ser[r["series"]].append((int(r["N"]), float(r["L1"][0])))
-
+    # --- (b) Titarev–Toro L1(rho) vs power-of-two N (512..16384 across ALL codes) ---
     refs_1d = lad.references("/raven/u/uli/voronoi-cpp/build-1d/runs/refs")
-    for eq_ser, base_ser in [("gizmo-mfm-eq", "gizmo-mfm-gku"),
-                             ("gizmo-mfv-eq", "gizmo-mfv-gku"),
-                             ("opengadget3-wc4", None)]:
-        pts_d = dict(by_ser[base_ser]) if base_ser else {}
-        for n_eq in (512, 1024, 2048, 4096, 8192):
-            if os.path.isfile(f"{GIZMO_EQ_ROWS}/{eq_ser}_titarev-toro_{n_eq}.npy"):
-                sc = lad.measure(GIZMO_EQ_ROWS, eq_ser, "titarev-toro", n_eq, refs_1d)
-                if sc and sc["L1"][0] is not None:
-                    pts_d[n_eq] = float(sc["L1"][0])
-        by_ser[eq_ser + "-merged"] = sorted(pts_d.items())
-
     lad_res = lad.orders(json.load(open(LADDER_JSON)))
     for ser, col, ls, mk in [
         ("luna-mc", C_BLUE, "-", "o"),
@@ -286,30 +299,34 @@ def fig2_titarev_toro_leblanc():
         mfc = "none" if ser == "static" else col
         ax_ttc.loglog([o["N"][i] for i in keep], [o["L1"][i] for i in keep],
                       color=col, ls=ls, marker=mk, ms=5.8, lw=1.9, markerfacecolor=mfc)
-    for ser, col, ls, mk in [
-        ("arepo-wide", C_RED, "-.", "D"),
-        ("gizmo-mfm-eq-merged", C_PURPLE, ":", "v"),
-        ("gizmo-mfv-eq-merged", C_BROWN, "--", "P"),
-        ("opengadget3-wc4-merged", C_CYAN, ":", "X"),
+
+    for root_s, ser, col, ls, mk in [
+        (CODES_ROWS, "arepo-wide", C_RED, "-.", "D"),
+        (CODES_ROWS, "gizmo-mfm-gku", C_PURPLE, ":", "v"),
+        (mfv_tt_root, mfv_tt_ser, C_BROWN, "--", "p"),
+        (GIZMO_EQ_ROWS, "opengadget3-wc4", C_CYAN, ":", "X"),
     ]:
-        pts = sorted(p for p in by_ser[ser] if 512 <= p[0] <= 16384)
+        pts = []
+        for n_i in ticks_tt:
+            val = measure_1d_l1_rho(root_s, ser, "titarev-toro", n_i, refs_1d)
+            if val is not None:
+                pts.append((n_i, val))
         if pts:
             ax_ttc.loglog([p[0] for p in pts], [p[1] for p in pts],
                           color=col, ls=ls, marker=mk, ms=5.5, lw=1.65)
 
     ax_ttc.set_xscale("log", base=2)
-    ticks_tt = [512, 1024, 2048, 4096, 8192, 16384]
     ax_ttc.set_xticks(ticks_tt)
     ax_ttc.set_xticklabels([str(t) for t in ticks_tt])
     ax_ttc.minorticks_off()
-    ax_ttc.set_ylim(3.5e-3, 7.5e-1)
+    ax_ttc.set_ylim(9e-4, 8.5e-1)
     ax_ttc.set_xlabel(r"Cells $N$")
     ax_ttc.set_ylabel(r"Density error $L_1(\rho)$")
     decorate(ax_ttc)
     ax_ttc.minorticks_off()
-    tag(ax_ttc, "(b)", x=0.95, y=0.94, ha="right")
+    tag(ax_ttc, "(b)", x=0.05, y=0.10, va="bottom")
 
-    # --- (c) Full LeBlanc shock tube (1024) & (d) Zoom around contact and shock front [0.45, 0.88] ---
+    # --- (c) Full LeBlanc shock tube (16384 for ALL codes) & (d) Zoom around contact and shock front [0.45, 0.88] ---
     e_lb = np.linspace(0.0, 1.0, 16001)
     x_lbe = 0.5 * (e_lb[:-1] + e_lb[1:])
     rho_lbe = pr1d.exact("leblanc", e_lb[:-1], e_lb[1:])[0]
@@ -319,22 +336,15 @@ def fig2_titarev_toro_leblanc():
     m_ez = (x_lbe >= w_lb[0]) & (x_lbe <= w_lb[1])
     ax_lbz.semilogy(x_lbe[m_ez], rho_lbe[m_ez], color="0.15", lw=2.0, ls="-", label="Exact / AthenaK")
 
-    lb_curves = []
-    n_og_lb = 16384 if os.path.isfile(f"{GIZMO_EQ_ROWS}/opengadget3-wc4_leblanc_16384.npy") else 1024
-    if os.path.isfile(f"{GIZMO_EQ_ROWS}/opengadget3-wc4_leblanc_{n_og_lb}.npy"):
-        lb_curves.append((GIZMO_EQ_ROWS, "opengadget3-wc4", n_og_lb, "OpenGadget-3", C_CYAN, ":", 1.5, "X"))
-    n_mfv_lb = 16384 if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfv-eq_leblanc_16384.npy") else 1024
-    if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfv-eq_leblanc_{n_mfv_lb}.npy"):
-        lb_curves.append((GIZMO_EQ_ROWS, "gizmo-mfv-eq", n_mfv_lb, "GIZMO MFV", C_BROWN, "--", 1.5, "P"))
-    n_mfm_lb = 16384 if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfm-eq_leblanc_16384.npy") else 1024
-    if os.path.isfile(f"{GIZMO_EQ_ROWS}/gizmo-mfm-eq_leblanc_{n_mfm_lb}.npy"):
-        lb_curves.append((GIZMO_EQ_ROWS, "gizmo-mfm-eq", n_mfm_lb, "GIZMO MFM", C_PURPLE, ":", 1.65, "v"))
-    lb_curves.extend([
-        (CODES_ROWS, "arepo-x", 1024, "AREPO", C_RED, "-.", 1.6, "D"),
-        (LAD_RUNS, "luna-mc", 1024, "LUNA", C_BLUE, "-", 1.65, "o"),
-        (LAD_RUNS, "static", 1024, "LUNA++ static", C_ORANGE, "--", 1.65, "s"),
-        (LAD_RUNS, "moving", 1024, "LUNA++ moving", C_GREEN, "-", 2.0, "^"),
-    ])
+    lb_curves = [
+        (GIZMO_EQ_ROWS, "opengadget3-wc4", 16384, "OpenGadget-3", C_CYAN, ":", 1.5, "X"),
+        (GIZMO_EQ_ROWS, "gizmo-mfv-eq", 16384, "GIZMO MFV", C_BROWN, "--", 1.5, "p"),
+        (GIZMO_EQ_ROWS, "gizmo-mfm-eq", 16384, "GIZMO MFM", C_PURPLE, ":", 1.65, "v"),
+        (CODES_ROWS, "arepo-x-wide", 16384, "AREPO", C_RED, "-.", 1.6, "D"),
+        (LAD_RUNS, "luna-mc", 16384, "LUNA", C_BLUE, "-", 1.65, "o"),
+        (LAD_RUNS, "static", 16384, "LUNA++ static", C_ORANGE, "--", 1.65, "s"),
+        (LAD_RUNS, "moving", 16384, "LUNA++ moving", C_GREEN, "-", 2.0, "^"),
+    ]
 
     for root, ser, n_lb, lbl, col, ls, lw, mk in lb_curves:
         x, rho, *_ = load_1d_run(root, ser, "leblanc", n_lb)
@@ -414,12 +424,14 @@ def norm3d_vortex_avg_rho(npy_path, nx_val):
 
 
 def fig3_moving_convergence():
-    """Fig. 3: 1x2 second-order moving-mesh convergence across LUNA++, LUNA, AREPO, and AREPO2:
+    """Fig. 3: 1x2 second-order moving-mesh convergence across ALL codes (LUNA++, LUNA, AREPO, AREPO2,
+    GIZMO MFM, GIZMO MFV, OpenGadget-3):
     (a) 1D smooth simple wave L1(rho) vs Cells N (256..16384);
     (b) 3D nonlinear Yee isentropic vortex L1(rho) vs Cells N^3 (32^3..256^3)."""
     apply_style()
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(FIGSIZE[0] * 2, FIGSIZE[1]), layout="constrained")
 
+    ticks_1d = [256, 512, 1024, 2048, 4096, 8192, 16384]
     lad_res = lad.orders(json.load(open(LADDER_JSON)))
     for ser, lbl, col, ls, mk, mfc in [
         ("luna-mc", "LUNA", C_BLUE, "-", "o", C_BLUE),
@@ -430,42 +442,57 @@ def fig3_moving_convergence():
         keep = [i for i, n_i in enumerate(o["N"]) if 256 <= n_i <= 16384]
         ns = np.array([o["N"][i] for i in keep], float)
         ys = np.array([o["L1"][i] for i in keep], float)
-        ax1.loglog(ns, ys, color=col, ls=ls, marker=mk, ms=6.2, lw=2.0, markerfacecolor=mfc, label=lbl)
+        ax1.loglog(ns, ys, color=col, ls=ls, marker=mk, ms=6.0, lw=1.95, markerfacecolor=mfc, label=lbl)
 
     refs_1d = lad.references("/raven/u/uli/voronoi-cpp/build-1d/runs/refs")
     arepo1_pts, arepo2_pts = [], []
-    for n_a in (256, 512, 1024, 2048, 4096):
+    for n_a in ticks_1d:
         for root_a in (f"{AREPO2_CONV}/1d/rows", CODES_ROWS):
-            if os.path.isfile(f"{root_a}/arepo_simple-wave_{n_a}.npy"):
-                sc = lad.measure(root_a, "arepo", "simple-wave", n_a, refs_1d)
-                if sc and sc["L1"][0] is not None:
-                    arepo1_pts.append((n_a, float(sc["L1"][0])))
-                    break
-        if os.path.isfile(f"{AREPO2_CONV}/1d/rows/arepo2_simple-wave_{n_a}.npy"):
-            sc2 = lad.measure(f"{AREPO2_CONV}/1d/rows", "arepo2", "simple-wave", n_a, refs_1d)
-            if sc2 and sc2["L1"][0] is not None:
-                arepo2_pts.append((n_a, float(sc2["L1"][0])))
+            val1 = measure_1d_l1_rho(root_a, "arepo", "simple-wave", n_a, refs_1d)
+            if val1 is not None:
+                arepo1_pts.append((n_a, val1))
+                break
+        val2 = measure_1d_l1_rho(f"{AREPO2_CONV}/1d/rows", "arepo2", "simple-wave", n_a, refs_1d)
+        if val2 is not None:
+            arepo2_pts.append((n_a, val2))
+
     if arepo1_pts:
         ax1.loglog([p[0] for p in arepo1_pts], [p[1] for p in arepo1_pts],
-                   color=C_RED, ls="-.", marker="D", ms=5.8, lw=1.85, label="AREPO")
+                   color=C_RED, ls="-.", marker="D", ms=5.6, lw=1.8, label="AREPO")
     if arepo2_pts:
         ax1.loglog([p[0] for p in arepo2_pts], [p[1] for p in arepo2_pts],
-                   color=C_PURPLE, ls=":", marker="P", ms=6.4, lw=1.9, markerfacecolor="none", mew=1.6, label="AREPO2")
+                   color=C_AREPO2, ls=":", marker="P", ms=6.2, lw=1.85,
+                   markerfacecolor="none", mew=1.55, label="AREPO2")
+
+    for root_s, ser, lbl, col, ls, mk in [
+        (CODES_ROWS, "gizmo-mfm-gku", "GIZMO MFM", C_PURPLE, ":", "v"),
+        (CODES_ROWS, "gizmo-mfv-gku", "GIZMO MFV", C_BROWN, "--", "p"),
+        (GIZMO_EQ_ROWS, "opengadget3-wc4", "OpenGadget-3", C_CYAN, ":", "X"),
+    ]:
+        pts = []
+        for n_i in ticks_1d:
+            val = measure_1d_l1_rho(root_s, ser, "simple-wave", n_i, refs_1d)
+            if val is not None:
+                pts.append((n_i, val))
+        if pts:
+            ax1.loglog([p[0] for p in pts], [p[1] for p in pts],
+                       color=col, ls=ls, marker=mk, ms=5.5, lw=1.75, label=lbl)
 
     ns_ref = np.array([256.0, 16384.0])
-    y0_ref = 7.0e-5
-    ax1.loglog(ns_ref, y0_ref * (ns_ref / ns_ref[0]) ** -2, color=C_GRAY, ls=":", lw=1.5, label=r"slope $-2$")
+    ax1.loglog(ns_ref, 7.0e-5 * (ns_ref / ns_ref[0]) ** -2, color=C_GRAY, ls=":", lw=1.45)
+    ax1.loglog(ns_ref, 1.2e-3 * (ns_ref / ns_ref[0]) ** -1, color="0.55", ls="--", lw=1.2)
     ax1.set_xscale("log", base=2)
-    ticks_1d = [256, 512, 1024, 2048, 4096, 8192, 16384]
     ax1.set_xticks(ticks_1d)
     ax1.set_xticklabels([str(t) for t in ticks_1d])
     ax1.minorticks_off()
+    ax1.set_ylim(5e-9, 1.5e-1)
     ax1.set_xlabel(r"Cells $N$")
     ax1.set_ylabel(r"Density error $L_1(\rho)$")
     decorate(ax1)
     ax1.minorticks_off()
-    tag(ax1, "(a)", x=0.04, y=0.10, va="bottom")
-    legend(ax1, loc="upper right", fontsize=10.6)
+    tag(ax1, "(a)", x=0.95, y=0.94, ha="right")
+    legend(ax1, loc="lower left", fontsize=9.1, ncol=2, columnspacing=0.9,
+           handlelength=1.55, labelspacing=0.25)
 
     vr = load_vortex_rows()
     nx = np.array([32, 64, 128, 256], int)
@@ -473,18 +500,18 @@ def fig3_moving_convergence():
     pick = (d_luna["dim"] == 3) & (d_luna["limiter"] == 1) & (d_luna["vx"] == 0) & (d_luna["cfl"] == 0.8) & (d_luna["ic_quad"] == 8)
     order_l = np.argsort(d_luna["nx"][pick])
     ax2.loglog(d_luna["nx"][pick][order_l], d_luna["avg_rho_L1"][pick][order_l],
-               color=C_BLUE, ls="-", marker="o", ms=6.2, lw=2.0, label="LUNA")
+               color=C_BLUE, ls="-", marker="o", ms=6.0, lw=1.95, label="LUNA")
 
     ax2.loglog(nx, [vr["sta", int(n)][0] for n in nx],
-               color=C_ORANGE, ls="--", marker="s", ms=6.2, lw=1.9, markerfacecolor="none", label="LUNA++ static")
+               color=C_ORANGE, ls="--", marker="s", ms=6.0, lw=1.85, markerfacecolor="none", label="LUNA++ static")
     ax2.loglog(nx, [vr["mov", int(n)][0] for n in nx],
-               color=C_BROWN, ls="-.", marker="v", ms=6.0, lw=1.8, label="LUNA++ 1-flux naive")
+               color="#7f7f7f", ls="-.", marker="<", ms=5.8, lw=1.75, label="LUNA++ 1-flux naive")
     ax2.loglog(nx, [vr["tp", int(n)][0] for n in nx],
-               color=C_GREEN, ls="-", marker="D", ms=6.2, lw=2.0, label="LUNA++ 2-pass Heun")
+               color=C_GREEN, ls="-", marker="D", ms=6.0, lw=1.95, label="LUNA++ 2-pass Heun")
     ax2.loglog(nx, [vr["onep", int(n)][0] for n in nx],
-               color="#111111", ls=":", marker="^", ms=6.8, lw=2.1, markerfacecolor="none", mew=1.8, label="LUNA++ 1-pass ALE")
+               color="#111111", ls=":", marker="^", ms=6.6, lw=2.05, markerfacecolor="none", mew=1.75, label="LUNA++ 1-pass ALE")
 
-    arepo_3d, arepo2_3d = [], []
+    arepo_3d, arepo2_3d, mfm_3d, mfv_3d, og3_3d = [], [], [], [], []
     for n3 in (32, 64, 128):
         v1 = norm3d_vortex_avg_rho(f"{CODES_3D_OUT}/arepo_vortex_{n3}.npy", n3)
         if v1 is not None:
@@ -492,15 +519,41 @@ def fig3_moving_convergence():
         v2 = norm3d_vortex_avg_rho(f"{AREPO2_CONV}/3d/out/arepo2_vortex_{n3}.npy", n3)
         if v2 is not None:
             arepo2_3d.append((n3, v2))
+        mfm_p = (f"{VORTEX3D_CLEAN_OUT}/gizmo-mfm-lat_vortex_{n3}.npy"
+                 if os.path.isfile(f"{VORTEX3D_CLEAN_OUT}/gizmo-mfm-lat_vortex_{n3}.npy")
+                 else f"{CODES_3D_OUT}/gizmo-mfm-gku-vc_vortex_{n3}.npy")
+        vm = norm3d_vortex_avg_rho(mfm_p, n3)
+        if vm is not None:
+            mfm_3d.append((n3, vm))
+        mfv_p = (f"{VORTEX3D_CLEAN_OUT}/gizmo-mfv-lat_vortex_{n3}.npy"
+                 if os.path.isfile(f"{VORTEX3D_CLEAN_OUT}/gizmo-mfv-lat_vortex_{n3}.npy")
+                 else f"{CODES_3D_OUT}/gizmo-mfv-gku-vc_vortex_{n3}.npy")
+        vv = norm3d_vortex_avg_rho(mfv_p, n3)
+        if vv is not None:
+            mfv_3d.append((n3, vv))
+        vo = norm3d_vortex_avg_rho(f"{VORTEX3D_CLEAN_OUT}/opengadget3-wc4_vortex_{n3}.npy", n3)
+        if vo is not None:
+            og3_3d.append((n3, vo))
+
     if arepo_3d:
         ax2.loglog([p[0] for p in arepo_3d], [p[1] for p in arepo_3d],
-                   color=C_RED, ls="-.", marker="X", ms=6.0, lw=1.85, label="AREPO")
+                   color=C_RED, ls="-.", marker="D", ms=5.6, lw=1.8, label="AREPO")
     if arepo2_3d:
         ax2.loglog([p[0] for p in arepo2_3d], [p[1] for p in arepo2_3d],
-                   color=C_PURPLE, ls=":", marker="P", ms=6.4, lw=1.9, markerfacecolor="none", mew=1.6, label="AREPO2")
+                   color=C_AREPO2, ls=":", marker="P", ms=6.2, lw=1.85,
+                   markerfacecolor="none", mew=1.55, label="AREPO2")
+    if mfm_3d:
+        ax2.loglog([p[0] for p in mfm_3d], [p[1] for p in mfm_3d],
+                   color=C_PURPLE, ls=":", marker="v", ms=5.6, lw=1.75, label="GIZMO MFM")
+    if mfv_3d:
+        ax2.loglog([p[0] for p in mfv_3d], [p[1] for p in mfv_3d],
+                   color=C_BROWN, ls="--", marker="p", ms=5.6, lw=1.75, label="GIZMO MFV")
+    if og3_3d:
+        ax2.loglog([p[0] for p in og3_3d], [p[1] for p in og3_3d],
+                   color=C_CYAN, ls=":", marker="X", ms=5.6, lw=1.75, label="OpenGadget-3")
 
     nx_ref = np.array([32.0, 256.0])
-    ax2.loglog(nx_ref, 5.2e-3 * (nx_ref / 32.0) ** -2, color=C_GRAY, ls=":", lw=1.5)
+    ax2.loglog(nx_ref, 5.2e-3 * (nx_ref / 32.0) ** -2, color=C_GRAY, ls=":", lw=1.45, label=r"slope $-2$")
     ax2.loglog(nx_ref, 2.5e-3 * (nx_ref / 32.0) ** -1, color="0.55", ls="--", lw=1.2, label=r"slope $-1$")
 
     ax2.set_xscale("log", base=2)
@@ -508,18 +561,18 @@ def fig3_moving_convergence():
     ax2.set_xticklabels([f"${n}^3$" for n in nx])
     ax2.minorticks_off()
     ax2.set_xlim(27, 300)
-    ax2.set_ylim(5e-6, 3.0e-2)
+    ax2.set_ylim(5e-6, 1.5e-1)
     ax2.set_xlabel(r"Cells $N^3$")
     ax2.set_ylabel(r"Density error $L_1(\rho)$")
     decorate(ax2)
     ax2.minorticks_off()
-    tag(ax2, "(b)", x=0.04, y=0.08, va="bottom")
+    tag(ax2, "(b)", x=0.95, y=0.94, ha="right")
     h2, l2_lbl = ax2.get_legend_handles_labels()
     h2_map = dict(zip(l2_lbl, h2))
     want_b = [k for k in ("LUNA++ 1-pass ALE", "LUNA++ 2-pass Heun", "LUNA++ 1-flux naive",
-                          "LUNA++ static", "AREPO", "AREPO2") if k in h2_map]
+                          r"slope $-2$", r"slope $-1$") if k in h2_map]
     legend(ax2, handles=[h2_map[k] for k in want_b], labels=want_b,
-           loc="upper right", fontsize=10.2)
+           loc="lower left", fontsize=9.6, handlelength=1.6, labelspacing=0.25)
 
     save_both(fig, "fig3_moving_convergence_1pass_2pass")
 
