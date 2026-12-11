@@ -64,6 +64,8 @@ CODES_ROWS = "/ptmp/uli/luna-cpp-codes-suite/runs/1d/rows"
 CODES_3D_OUT = "/ptmp/uli/luna-cpp-codes-suite/runs/3d/out"
 AREPO2_CONV = "/ptmp/uli/luna-cpp-paper/arepo2_conv"
 GIZMO_EQ_ROWS = "/ptmp/uli/luna-cpp-paper/gizmo_1d_eqmass/rows"
+# OpenGadget-3 with DesNumNgb = 16 and MaxNumNgbDeviationRel = 1e-5 (its defaults, 7 and 0.01, put a floor under the error)
+OG3_ROWS = "/ptmp/uli/luna-cpp-paper/og3_1d_16ngb/rows"
 VORTEX3D_CLEAN_OUT = "/ptmp/uli/luna-cpp-paper/vortex3d_clean/out"
 L1_1D_CACHE = "/ptmp/uli/luna-cpp-paper/l1_1d_cache.json"
 VORTEX_LOGS = f"{VOR_RUNS}/build-1ddiag/logs"
@@ -467,7 +469,7 @@ def fig3_moving_convergence():
     for root_s, ser, lbl, col, ls, mk in [
         (CODES_ROWS, "gizmo-mfm-gku", "GIZMO MFM", C_PURPLE, ":", "v"),
         (CODES_ROWS, "gizmo-mfv-gku", "GIZMO MFV", C_BROWN, "--", "p"),
-        (GIZMO_EQ_ROWS, "opengadget3-wc4", "OpenGadget-3", C_CYAN, ":", "X"),
+        (OG3_ROWS, "opengadget3-wc4", "OpenGadget-3", C_CYAN, ":", "X"),
     ]:
         pts = []
         for n_i in ticks_1d:

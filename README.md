@@ -349,7 +349,7 @@ More ideas, each with a first test: [docs/ideas.md](docs/ideas.md).
 
 ![Figure 3: Single-pass vs two-pass moving-mesh second-order convergence](code_paper_figs/fig3_moving_convergence_1pass_2pass.png)
 
-**Figure 3.** Second-order $\mathcal{O}(N^{-2})$ moving-mesh convergence of `LUNA++` compared against `LUNA`, `AREPO`, `AREPO2`, `GIZMO` MFM and MFV, and `OpenGadget-3` (WC4 SPH): **(a)** 1D smooth nonlinear simple wave $L_1(\rho)$ from $256$ to $16384$ across all codes; **(b)** 3D nonlinear Yee isentropic vortex $L_1(\rho)$ from $32^3$ to $256^3$ (`AREPO`, `AREPO2`, `GIZMO` MFM/MFV, and `OpenGadget-3` from $32^3$ to $128^3$), showing that the single-pass midpoint ALE scheme (`LUNA++` 1-pass ALE) matches two-pass Heun (`LUNA++` 2-pass Heun) at second order while naive single-flux evaluation degrades to first order.
+**Figure 3.** Second-order $\mathcal{O}(N^{-2})$ moving-mesh convergence of `LUNA++` compared against `LUNA`, `AREPO`, `AREPO2`, `GIZMO` MFM and MFV, and `OpenGadget-3` (WC4 SPH): **(a)** 1D smooth nonlinear simple wave $L_1(\rho)$ from $256$ to $16384$ across all codes (`OpenGadget-3` with 16 neighbours and a neighbour-number tolerance of $10^{-5}$; `GIZMO` `gpu_kokkos_unified` `b5f45035`, whose MFV error here is first order in the time step); **(b)** 3D nonlinear Yee isentropic vortex $L_1(\rho)$ from $32^3$ to $256^3$ (`AREPO`, `AREPO2`, `GIZMO` MFM/MFV, and `OpenGadget-3` from $32^3$ to $128^3$), showing that the single-pass midpoint ALE scheme (`LUNA++` 1-pass ALE) matches two-pass Heun (`LUNA++` 2-pass Heun) at second order while naive single-flux evaluation degrades to first order.
 
 ![Figure 4: 2D Kelvin–Helmholtz instability roll-up and growth rate](code_paper_figs/fig4_kh_growth.png)
 
