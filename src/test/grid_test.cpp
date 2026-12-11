@@ -27,9 +27,9 @@ namespace {
 namespace g = hydro::grid;
 using Exec = Kokkos::DefaultExecutionSpace;
 
-// LUNA's bits are expected where nothing contracts a multiply and an add: host code without FMA instructions, or a device build with
-// LUNA_BIT_EXACT (-fmad=false). Elsewhere the states agree to rounding.
-#if defined(__FMA__) || (defined(KOKKOS_ENABLE_CUDA) && !defined(LUNA_BIT_EXACT))
+// LUNA's bits are expected in a LUNA_BIT_EXACT build only: it takes LUNA's own form of the HLLC flux (euler.hpp) and contracts no
+// multiply and add. The default build's shorter form equals it to rounding.
+#if defined(__FMA__) || !defined(LUNA_BIT_EXACT)
 constexpr bool exact = false;
 #else
 constexpr bool exact = true;

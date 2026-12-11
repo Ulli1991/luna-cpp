@@ -369,7 +369,6 @@ __global__ void __launch_bounds__(128, std::is_same_v<G, double> ? 2 : 4) sweep_
         // Store gradient row (exact match to Sweep::store)
         const long gi = static_cast<long>(i) * GradW;
         if constexpr (HalfGrad) {
-#if defined(LUNA_BIT_EXACT)
             float largest[3] = {0.0f, 0.0f, 0.0f};
             #pragma unroll
             for (int v = 0; v < 5; ++v)
@@ -402,18 +401,6 @@ __global__ void __launch_bounds__(128, std::is_same_v<G, double> ? 2 : 4) sweep_
                 static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k_exp[0]))) |
                 static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k_exp[1]))) << 8 |
                 static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k_exp[2]))) << 16;
-#else
-            float vals[15];
-            #pragma unroll
-            for (int v = 0; v < 5; ++v)
-                #pragma unroll
-                for (int a = 0; a < 3; ++a) vals[3 * v + a] = static_cast<float>(b[v][a]);
-            std::uint32_t w[8];
-            half::pack_tilus_3d(vals, w);
-            uint4* dst = reinterpret_cast<uint4*>(&P.g_out[gi]);
-            dst[0] = make_uint4(w[0], w[1], w[2], w[3]);
-            dst[1] = make_uint4(w[4], w[5], w[6], w[7]);
-#endif
         } else {
             #pragma unroll
             for (int v = 0; v < 5; ++v)
@@ -586,26 +573,12 @@ public:
     // Host copy of the limited density gradients of the last time_step(), one row per cell; for output.
     Kokkos::View<double**, Kokkos::HostSpace> density_gradients() const {
         Kokkos::View<double**, Kokkos::HostSpace> rows("density_gradients", n_, D);
-        if constexpr (P::half) {  // FP16/Tilus rows: decoded as FaceFlux::gradient does (the density group's exponent)
+        if constexpr (P::half) {  // FP16 rows: decoded as FaceFlux::gradient does (the density group's exponent)
             const auto g = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, gradients_);
-#if !defined(LUNA_BIT_EXACT)
-            if constexpr (D == 3) {
-                for (std::ptrdiff_t i = 0; i < std::ptrdiff_t(n_); ++i) {
-                    const std::uint32_t* src = reinterpret_cast<const std::uint32_t*>(&g(i, 0));
-                    std::uint32_t w[8];
-                    for (int u = 0; u < 8; ++u) w[u] = src[u];
-                    float out[15];
-                    half::unpack_tilus_3d(w, out);
-                    for (int a = 0; a < 3; ++a) rows(i, a) = static_cast<double>(out[a]);
-                }
-            } else
-#endif
-            {
-                const auto k = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, exponents_);
-                for (std::ptrdiff_t i = 0; i < std::ptrdiff_t(n_); ++i) {
-                    const float scale = half::power_of_two(-static_cast<int>(static_cast<std::int8_t>(k(i))));
-                    for (int a = 0; a < D; ++a) rows(i, a) = static_cast<double>(half::to_float(g(i, a)) * scale);
-                }
+            const auto k = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, exponents_);
+            for (std::ptrdiff_t i = 0; i < std::ptrdiff_t(n_); ++i) {
+                const float scale = half::power_of_two(-static_cast<int>(static_cast<std::int8_t>(k(i))));
+                for (int a = 0; a < D; ++a) rows(i, a) = static_cast<double>(half::to_float(g(i, a)) * scale);
             }
         } else {
             const auto g = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, gradients_);
@@ -870,13 +843,7 @@ public:
     static constexpr std::size_t sectors(std::size_t bytes) { return (bytes + 31) / 32 * 32; }
     std::size_t prim_bytes() const { return sectors(sizeof(double) * (V + 2) * static_cast<std::size_t>(n_)); }
     std::size_t gradient_bytes() const { return order_ == 1 ? sizeof(GStore) * gradient_width * static_cast<std::size_t>(n_) : 0; }
-    static constexpr bool tilus_3d_grad =
-#if defined(LUNA_BIT_EXACT)
-        false;
-#else
-        (D == 3 && P::half);
-#endif
-    std::size_t exponent_bytes() const { return order_ == 1 && P::half && !tilus_3d_grad ? sectors(sizeof(std::uint32_t) * static_cast<std::size_t>(n_)) : 0; }
+    std::size_t exponent_bytes() const { return order_ == 1 && P::half ? sectors(sizeof(std::uint32_t) * static_cast<std::size_t>(n_)) : 0; }
     std::size_t cell_row_bytes() const { return prim_bytes() + gradient_bytes() + exponent_bytes(); }
 
     // Scratch bytes: the mesh's spare ring pool, or after release_mesh() an array of the hydro's own, grown to fit.
@@ -1230,36 +1197,26 @@ public:
             }
         }
 
-        // The row of cell i; FP16/Tilus: each group (rho, v, P) is scaled by 2^k.
+        // The row of cell i; FP16: each group (rho, v, P) is scaled by 2^k.
         KOKKOS_INLINE_FUNCTION void store(int i, const Gradient<D, G>& grad) const {
             if constexpr (P::half) {
-                if constexpr (tilus_3d_grad) {
-                    float vals[15];
-                    for (int v = 0; v < 5; ++v)
-                        for (int a = 0; a < 3; ++a) vals[3 * v + a] = static_cast<float>(grad[v][a]);
-                    std::uint32_t w[8];
-                    half::pack_tilus_3d(vals, w);
-                    std::uint32_t* dst = reinterpret_cast<std::uint32_t*>(&g(i, 0));
-                    for (int u = 0; u < 8; ++u) dst[u] = w[u];
-                } else {
-                    float largest[3] = {0, 0, 0};
-                    for (int v = 0; v < V; ++v)
-                        for (int a = 0; a < D; ++a) {
-                            const int group = half::group<D>(D * v + a);
-                            largest[group] = Kokkos::fmax(largest[group], Kokkos::fabs(grad[v][a]));
-                        }
-                    int k[3];
-                    float scale[3];
-                    for (int s = 0; s < 3; ++s) {
-                        k[s] = half::group_exponent(largest[s]);
-                        scale[s] = half::power_of_two(k[s]);
+                float largest[3] = {0, 0, 0};
+                for (int v = 0; v < V; ++v)
+                    for (int a = 0; a < D; ++a) {
+                        const int group = half::group<D>(D * v + a);
+                        largest[group] = Kokkos::fmax(largest[group], Kokkos::fabs(grad[v][a]));
                     }
-                    for (int v = 0; v < V; ++v)
-                        for (int a = 0; a < D; ++a) g(i, D * v + a) = half::from_float(grad[v][a] * scale[half::group<D>(D * v + a)]);
-                    exponents(i) = static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k[0]))) |
-                                   static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k[1]))) << 8 |
-                                   static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k[2]))) << 16;
+                int k[3];
+                float scale[3];
+                for (int s = 0; s < 3; ++s) {
+                    k[s] = half::group_exponent(largest[s]);
+                    scale[s] = half::power_of_two(k[s]);
                 }
+                for (int v = 0; v < V; ++v)
+                    for (int a = 0; a < D; ++a) g(i, D * v + a) = half::from_float(grad[v][a] * scale[half::group<D>(D * v + a)]);
+                exponents(i) = static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k[0]))) |
+                               static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k[1]))) << 8 |
+                               static_cast<std::uint32_t>(static_cast<std::uint8_t>(static_cast<std::int8_t>(k[2]))) << 16;
             } else {
                 for (int v = 0; v < V; ++v)
                     for (int a = 0; a < D; ++a) g(i, D * v + a) = grad[v][a];
@@ -1618,7 +1575,7 @@ public:
                         args.fcen = geometry_.face_centroid.extent(0) ? geometry_.face_centroid.data() : nullptr;
                         args.w_out = Moving ? w_.data() : nullptr;
                         args.g_out = gradients_.data();
-                        args.exp_out = (P::half && !tilus_3d_grad) ? exponents_.data() : nullptr;
+                        args.exp_out = P::half ? exponents_.data() : nullptr;
                         static const bool no_fuse_dt = std::getenv("LUNA_SWEEP_NO_FUSE_DT") != nullptr;
                         const bool fuse_dt = !dt_trace_ && !no_fuse_dt;
                         if (fuse_dt) {
@@ -1899,28 +1856,10 @@ public:
         Gas gas;
         double dt;
 
-        // Cell i's gradient row, decoded from Tilus 32-B fused int15 or FP16 if needed. Used by: side(), MovingFlux::pass_side().
+        // Cell i's gradient row, decoded from FP16 if needed. Used by: side(), MovingFlux::pass_side().
         KOKKOS_INLINE_FUNCTION Gradient<D, G> gradient(int i) const {
             Gradient<D, G> grad;
             if constexpr (P::half) {
-                if constexpr (tilus_3d_grad) {
-                    std::uint32_t w[8];
-#if defined(__CUDA_ARCH__)
-                    const uint4* src = reinterpret_cast<const uint4*>(&g(i, 0));
-                    const uint4 lo = __ldg(src);
-                    const uint4 hi = __ldg(src + 1);
-                    w[0] = lo.x; w[1] = lo.y; w[2] = lo.z; w[3] = lo.w;
-                    w[4] = hi.x; w[5] = hi.y; w[6] = hi.z; w[7] = hi.w;
-#else
-                    const std::uint32_t* src = reinterpret_cast<const std::uint32_t*>(&g(i, 0));
-                    for (int u = 0; u < 8; ++u) w[u] = src[u];
-#endif
-                    float out[15];
-                    half::unpack_tilus_3d(w, out);
-                    for (int v = 0; v < 5; ++v)
-                        grad[v] = make_vec<3, G>([&](int a) { return static_cast<G>(out[3 * v + a]); });
-                    return grad;
-                }
                 const std::uint32_t k = gpu::ld_ro(&exponents(i));
                 float scale[3];
                 for (int s = 0; s < 3; ++s) scale[s] = half::power_of_two(-static_cast<int>(static_cast<std::int8_t>(k >> (8 * s))));
@@ -4468,19 +4407,27 @@ private:
     Motion motion_;
     bool both_meshes_;  // moving at order 1: step_moving()
     int n_, faces_ = 0;
+    // The small members together, ints then bools: no padding between them.
+    StepRule rule_ = StepRule::arepo;
+    int sweep_lanes_ = std::getenv("LUNA_SWEEP_LANES") ? std::atoi(std::getenv("LUNA_SWEEP_LANES")) : 1;
+    int old_faces_count_ = 0;
+    int old_faces_cap_ = 0;
+    int passes_ = std::getenv("LUNA_PASSES") ? std::atoi(std::getenv("LUNA_PASSES")) : 2;  // flux passes of a moving step
     bool swept_ = false;
     bool tangent_swept_ = false;  // time_step_tangent() also swept the tangents (dW, dg) for the next step_tangent()
-    std::map<std::string, Kokkos::View<char*, Memory>> work_;  // the moving derivatives' work arrays by label (work())
     mutable bool prims_ready_ = false;  // the last update wrote prims_ for the current Q and mesh
-    StepRule rule_ = StepRule::arepo;
-    // |area| per face kept for the sweep (LUNA_NO_MAGNITUDES turns it off, for measurements).
-    using Magnitudes = Kokkos::View<double*, Memory, Unmanaged>;
-    Magnitudes magnitudes_;
     bool magnitudes_valid_ = false;
     bool cache_magnitudes_ = std::getenv("LUNA_NO_MAGNITUDES") == nullptr;
     bool sweep_general_ = std::getenv("LUNA_SWEEP_GENERAL") != nullptr;  // sweep(): the general functor only (measurement)
-    int sweep_lanes_ = std::getenv("LUNA_SWEEP_LANES") ? std::atoi(std::getenv("LUNA_SWEEP_LANES")) : 1;
     bool dt_trace_ = std::getenv("LUNA_DT_TRACE") != nullptr;  // trace_step(): the limiting terms of each time step (diagnostic)
+    mutable bool fallbacks_read_ = false;
+    bool old_faces_pinned_ = false;
+    bool old_faces_valid_ = false;
+    bool gcl_trace_ = std::getenv("LUNA_GCL_TRACE") != nullptr;  // trace_volumes(): swept volumes against volume changes (diagnostic)
+    std::map<std::string, Kokkos::View<char*, Memory>> work_;  // the moving derivatives' work arrays by label (work())
+    // |area| per face kept for the sweep (LUNA_NO_MAGNITUDES turns it off, for measurements).
+    using Magnitudes = Kokkos::View<double*, Memory, Unmanaged>;
+    Magnitudes magnitudes_;
     long long traced_steps_ = 0;
     // Fallbacks of the two flux passes of the last step (one pass: the first), read back by fallbacks() once a step.
     Kokkos::View<long long[2], Memory> fallback_counts_{"hydro_fallbacks"};
@@ -4488,7 +4435,6 @@ private:
     Kokkos::View<unsigned long long, Memory> dt_key_{"hydro_dt_key"};
     Kokkos::View<int[2], Memory> unmatched_counts_{"hydro_unmatched_counts"};
     Kokkos::View<int[2], Kokkos::HostSpace> unmatched_host_{"hydro_unmatched_host"};
-    mutable bool fallbacks_read_ = false;
     mutable long long fallbacks_last_ = 0;
     Kokkos::Timer timer_;
     Cells q_, next_;
@@ -4499,12 +4445,6 @@ private:
     Steps steps_;                      // moving step: each point's whole grid steps over dt (keep_centroids)
     // One-pass step: each t^n face packed into 28 B (int32 owner/neighbour, 31-bit area, 15-bit centroid, int8 exponents).
     OldFaces old_faces_;
-    int old_faces_count_ = 0;
-    int old_faces_cap_ = 0;
-    bool old_faces_pinned_ = false;
-    bool old_faces_valid_ = false;
-    int passes_ = std::getenv("LUNA_PASSES") ? std::atoi(std::getenv("LUNA_PASSES")) : 2;  // flux passes of a moving step
-    bool gcl_trace_ = std::getenv("LUNA_GCL_TRACE") != nullptr;  // trace_volumes(): swept volumes against volume changes (diagnostic)
     Kokkos::View<double*, Memory> gcl_volume_;
     long long gcl_steps_ = 0;
     Kokkos::View<char*, Memory> held_;  // moving step: the rows of prims_, gradients_, exponents_

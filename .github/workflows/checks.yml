@@ -43,3 +43,9 @@ jobs:
         run: bash scripts/lint_cpp.sh build
       - name: CPU correctness tests
         run: ctest --test-dir build --output-on-failure --parallel 2
+      - name: LUNA's bits on the fixed grid (LUNA_BIT_EXACT)
+        if: matrix.sanitizers == 'OFF'
+        run: |
+          cmake -S . -B build-bits -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/tmp/kokkos-install -DLUNA_BIT_EXACT=ON
+          cmake --build build-bits --parallel 2 --target grid_test
+          ctest --test-dir build-bits --output-on-failure -R '^grid$'
